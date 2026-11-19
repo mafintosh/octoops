@@ -70,7 +70,7 @@ reconciles actual state with desired state using `gh api` calls.
 7. Apply branch protection rules
 8. Set up environments with team reviewers
 9. Apply rulesets (create or update by name)
-10. Set up npm trusted publishing (OIDC) if `npm` config present
+10. Set up npm trusted publishing (OIDC) if `npm` config present, and package access (`access`, `teams`), each key on its own
 11. Set up crates.io trusted publishing (OIDC) if `crates` config present, publishing a placeholder 0.0.0 first for a crate that doesn't exist
 
 ## Behavior
@@ -111,6 +111,31 @@ An entry of `admins` or `members` is a GitHub login, or a record `{ github, npm 
 - The same login with two different `npm` values is an error
 - A record may carry `role`, `admin` or `member`. An admin record in `members` is the same as
   that login in `admins`: both produce the same two lists of logins, in config and in state
+
+## npm organizations and package access
+
+`npmOrgs` at the config root is keyed by npm org name and holds `members` (`username`, `role`)
+and `teams` (`name`, `members`). It is reconciled before repos.
+
+- People are named by GitHub login and swapped for the npm username on their member record
+  when the config loads. Someone unknown, or without an npm username, is an error
+- A file that names people without listing the org's members takes the list from the other
+  files of a manifest, or from the file named with `--members`. With neither it is refused
+
+- Roster first, then teams, then team members. Removals run last
+- In state and no longer in the config means removed: `npm org rm`, `npm team destroy`,
+  `npm team rm`
+- The caller is never removed from a roster or demoted from `owner`
+- A team is created only if `npm team ls` does not list it
+
+On the repo `npm` block:
+
+- `access` (`public` | `private`) runs `npm access set status=`. Private needs a scoped package
+- `teams` (`{ team: "scope:team", permission: "read-only" | "read-write" }`) runs
+  `npm access grant` and `npm access revoke`
+- Going private revokes the org's `developers` team first, unless `teams` lists it
+- The two keys are diffed one by one. The rest of the block stays one unit
+- Access is set before publishers and maintainers, straight after the placeholder publish
 
 ## Permissions
 
