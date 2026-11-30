@@ -1,0 +1,38 @@
+#!/usr/bin/env node
+// Stands in for gh in tests. Logs every call to $FAKE_DIR/calls.log, answers
+// the reads octoops makes from $FAKE_DIR/world.json, accepts any write, and
+// fails on a read it has no answer for.
+const fs = require('fs')
+const path = require('path')
+
+const dir = process.env.FAKE_DIR
+const args = process.argv.slice(2)
+fs.appendFileSync(path.join(dir, 'calls.log'), 'gh ' + args.join(' ') + '\n')
+const world = JSON.parse(fs.readFileSync(path.join(dir, 'world.json'), 'utf8'))
+
+function fail(message) {
+  process.stderr.write(message + '\n')
+  process.exit(1)
+}
+
+process.stdin.resume()
+process.stdin.on('data', () => {})
+process.stdin.on('end', () => {
+  if ((world.fail || []).some((f) => args.join(' ').includes(f))) fail('fake gh: forced failure')
+  if (args[0] !== 'api') fail('fake gh: no stub for ' + args.join(' '))
+
+  const route = args[1]
+  const at = args.indexOf('--method')
+  if (at !== -1) return console.log('{}')
+
+  let m
+  if ((m = route.match(/^repos\/([^/]+)\/([^/]+)$/))) {
+    if ((world.missingRepos || []).includes(m[2])) fail('gh: Not Found (HTTP 404)')
+    return console.log(JSON.stringify({ name: m[2], full_name: m[1] + '/' + m[2] }))
+  }
+  if ((m = route.match(/^orgs\/[^/]+\/teams\/([^/]+)$/))) {
+    if (!(world.teams || []).includes(m[1])) fail('gh: Not Found (HTTP 404)')
+    return console.log(JSON.stringify({ id: 1, slug: m[1], name: m[1], privacy: 'closed' }))
+  }
+  fail('fake gh: no stub for ' + args.join(' '))
+})
