@@ -41,7 +41,7 @@ const importCmd = command(
   summary('Import existing org config to JSON'),
   arg('<org>', 'GitHub org to import'),
   flag('--output|-o [path]', 'Output file path (default: stdout)'),
-  flag('--only [sections]', 'Comma-separated sections to import (members,teams,secrets,repos)'),
+  flag('--only [sections]', 'Comma-separated sections to import (members,teams,secrets,runners,repos)'),
   flag('--repos [file]', 'Path to file with newline-separated repo names to import'),
   async function () {
     const opts = {}
