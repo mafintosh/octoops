@@ -45,7 +45,7 @@ octoops lint config.json
 octoops lint org-manifest.json
 ```
 
-It runs every check `apply` does before its first API call (unknown properties, unknown presets and defaults, malformed secrets, team members missing from `admins`/`members`, an app declared in two places) and exits non-zero on an error. Given a manifest it lints each included file and also catches an app that sits in the root `apps` list of one file and on a repo entry in another.
+It runs every check `apply` does before its first API call (unknown properties, unknown presets and defaults, malformed secrets, team members missing from `admins`/`members`, an app declared in two places, malformed `npmOrgs` and npm package access) and exits non-zero on an error. Given a manifest it lints each included file and also catches an app that sits in the root `apps` list of one file and on a repo entry in another, and an npm org declared in two files.
 
 Print a repo entry the way `apply` sees it, with `extends`, `defaults` and presets all resolved:
 
@@ -225,7 +225,7 @@ Top-level repo fields for basic settings:
 
 Omitting a field leaves the current GitHub value untouched. Setting it makes octoops reconcile it.
 
-That holds for plain settings. Anything an apply created and recorded in state (teams, collaborators, topics, branch protection, rulesets, environments, secrets, npm trusted publishers, app repo access, org teams, org members, org secrets, runner groups, hosted runners) follows one rule: in state but no longer in the config means it is removed on the next apply. Removing a whole key is the same as emptying it. State is the only thing that drives this, so anything made by hand that no apply ever recorded is left alone; `resync` brings such things into state. The exceptions are a repo entry itself (needs `deleted: true`, see below) and values that cannot be unset, such as npm maintainers and deprecation.
+That holds for plain settings. Anything an apply created and recorded in state (teams, collaborators, topics, branch protection, rulesets, environments, secrets, npm trusted publishers, npm org members, app repo access, org teams, org members, org secrets, runner groups, hosted runners) follows one rule: in state but no longer in the config means it is removed on the next apply. Removing a whole key is the same as emptying it. State is the only thing that drives this, so anything made by hand that no apply ever recorded is left alone; `resync` brings such things into state. The exceptions are a repo entry itself (needs `deleted: true`, see below) and values that cannot be unset, such as npm maintainers and deprecation.
 
 ### Sharing config across files
 
@@ -995,7 +995,7 @@ octoops npm-trust config.json                 # every publisher, with its clock
 octoops npm-trust config.json --unconfirmed   # only those still waiting on a trusted publish
 ```
 
-It takes a manifest with `includes` as well, and reads the same state an apply would. A `confirmed` entry means the registry has seen a publish through that publisher after `setAt`, which npm never expires. It does not mean the publisher still exists: one revoked by hand on npm, or revoked and recreated, looks the same from the outside. Only `npm trust list` can tell, so if that might have happened, edit the `npm` block (or `seed` the repo) to force a resync.
+It takes a manifest with `includes` as well, and reads the same state an apply would. A `confirmed` entry means the registry has seen a publish through that publisher after `setAt`, which npm never expires. It does not mean the publisher still exists: one revoked by hand on npm, or revoked and recreated, looks the same from the outside. Only `npm trust list` can tell, so if that might have happened, edit the `npm` block (anything in it but `access`), or `seed` the repo, to force a resync.
 
 Publishers seen for the first time without a `setAt`, such as state from before this feature or a fresh `seed`/`resync`, are confirmed if any version at all was published through them. If none was, the clock starts at that apply (`npm-trust-track`), so a publisher that already expired is recreated within two days instead of failing the next release. Archived repos are skipped: their workflow can't run, so there is nothing to confirm. Deprecated packages (`deprecated` set to a message or `true`) are not renewed either: a publisher that never published is left to expire rather than recreated every window for a package nobody means to release again. Its entry keeps its clock, so lifting the deprecation makes it overdue at once and the next apply checks and renews it. Removing a workflow from `trustedPublishing` revokes that publisher on npm and drops its entry. Removing `trustedPublishing` from a package still in the state revokes every publisher of this repo on npm (`npm-untrust`, needs an npm login) and drops the package from the state.
 
@@ -1027,6 +1027,52 @@ You can also deprecate a package:
 Like every other field, deprecation is only reconciled when the `npm` block differs from recorded state — a matching re-apply does nothing. When it does run, octoops checks the live registry first and only calls `npm deprecate` if the current message actually differs (`npm-deprecate` / `npm-undeprecate` log lines). If the package isn't on npm yet you'll see a `skip-deprecate` line.
 
 This also works on **archived** repos: the npm registry is independent of GitHub's archive flag, so octoops still reconciles deprecation (and other npm state) even when `archived: true` — deprecating a package while archiving its repo is the common case.
+
+### npm organizations
+
+```json
+{
+  "org": "my-org",
+  "members": ["alice", { "github": "bob", "npm": "bob-on-npm" }, { "github": "eve" }],
+  "npmOrgs": {
+    "my-scope": {
+      "everyone": true,
+      "members": [{ "username": "alice", "role": "owner" }]
+    }
+  }
+}
+```
+
+`npmOrgs` says who is in an npm org. It is keyed by npm org name: the scope without its `@`. It does not depend on `org`, since one GitHub org can publish to several npm orgs.
+
+- `everyone` puts every member of the org who has an npm username in the npm org, as a `developer`. Above, that is `bob-on-npm`. `eve` has no npm account and is left out.
+- `members` gives someone a role by name: `developer`, `admin` or `owner`. People are named by GitHub login, as everywhere else in a config, and reached by the npm username on their [member record](#manage-org-members). Someone who is not a member, or whose record has no `npm`, cannot be listed.
+
+An npm org is declared in the file that holds the org's `members`, and in one file only.
+
+npm orgs are reconciled before repos. Like the rest of state, someone an apply added who is no longer in the config is removed from the npm org. The caller is never removed nor demoted from `owner` (`npm-keep-self`). Someone `everyone` brings in who is already in the npm org keeps the role they have there.
+
+The caller needs an npm login that is an owner or admin of the org.
+
+#### Package access
+
+```json
+"npm": {
+  "package": "@my-scope/foo",
+  "access": "private",
+  "trustedPublishing": { "workflow": "publish.yml", "environment": "npm" }
+}
+```
+
+- `access` is `public` or `private`. Only a scoped package can be private. A package that does not exist yet gets its placeholder published restricted.
+
+A private package can be installed by everyone in its npm org, and published by none of them. Every npm org has a team, `developers`, that holds all its members; octoops gives that team `read-only` on the package (`npm-grant`). Publishing goes on as before, through the package's trusted publisher or its maintainers.
+
+`access` is diffed against state on its own. Changing it leaves the package's publishers, maintainers and deprecation alone. Taking it out of the config leaves the registry as it is.
+
+An unknown key in the `npm` block is reported with a warning, like one on a repo.
+
+A private package cannot be read anonymously, so whether its trusted publisher has published is read through `npm view`, which only shows the latest version.
 
 ### PyPI trusted publishing (OIDC)
 
