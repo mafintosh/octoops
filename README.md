@@ -24,6 +24,7 @@ octoops import my-org -o config.json
 octoops import my-org --only members
 octoops import my-org --only members,teams
 octoops import my-org --only secrets
+octoops import my-org --only runners
 ```
 
 Seed state from an existing config (skips GitHub API calls):
@@ -530,6 +531,8 @@ Other:
 - `pruneOfflineRunners: true` — remove offline/stale self-hosted runners at the org level on every apply.
 
 Groups and hosted runners in state but not in config are deleted. Default runner groups (`Default`) are never deleted even if they're not in config.
+
+`import` reads runner groups and hosted runners from GitHub, leaving out the default group and groups inherited from the enterprise. `resync` reads the ones the config names and records them as they are on GitHub, so a group or runner removed by hand is created again on the next apply and one that drifted (the repos of a `selected` group, say) is set back. Fields the config leaves out are not recorded. `seed` records them straight from the config.
 
 ### Environments
 

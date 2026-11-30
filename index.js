@@ -59,6 +59,15 @@ async function importOrg(org, opts = {}) {
     } catch {}
   }
 
+  if (!only || only.has('runners')) {
+    console.log('fetching org runners...')
+    try {
+      const runners = await importOrgRunners(org, opts)
+      if (Object.keys(runners.runnerGroups).length) config.runnerGroups = runners.runnerGroups
+      if (Object.keys(runners.hostedRunners).length) config.hostedRunners = runners.hostedRunners
+    } catch {}
+  }
+
   if (!only || only.has('teams')) {
     console.log('fetching org teams...')
     const orgTeams = await importOrgTeams(org, opts.teams)
@@ -97,6 +106,41 @@ async function importOrgSecrets(org) {
     out[s.name] = entry
   }
   return out
+}
+
+// without a name filter the default group and the ones inherited from the
+// enterprise are left out, the org cannot create or delete those
+async function importOrgRunners(org, opts = {}) {
+  const groups = await listRunnerGroups(org)
+  const groupNames = new Map(groups.map((g) => [g.id, g.name]))
+  const runnerGroups = {}
+
+  for (const g of groups) {
+    if (opts.runnerGroups ? !opts.runnerGroups.includes(g.name) : g.default || g.inherited) continue
+    const entry = { visibility: g.visibility }
+    if (g.allows_public_repositories !== undefined) entry.allowsPublicRepositories = g.allows_public_repositories
+    if (g.restricted_to_workflows) entry.restrictedToWorkflows = g.selected_workflows || []
+    if (g.visibility === 'selected') entry.repos = await listRunnerGroupRepos(org, g.id)
+    runnerGroups[g.name] = entry
+  }
+
+  const hostedRunners = {}
+  for (const r of await listHostedRunners(org)) {
+    if (opts.hostedRunners && !(r.name in opts.hostedRunners)) continue
+    // an image goes by its id or its display name, keep the one the config uses
+    const image = r.image_details || {}
+    const spelled = opts.hostedRunners && opts.hostedRunners[r.name].image
+    const entry = {
+      size: r.machine_size_details ? r.machine_size_details.id : r.size,
+      image: spelled !== undefined && spelled === image.display_name ? spelled : image.id,
+      runnerGroup: groupNames.get(r.runner_group_id)
+    }
+    if (r.maximum_runners !== undefined) entry.maximumRunners = r.maximum_runners
+    if (r.public_ip_enabled !== undefined) entry.enableStaticIp = r.public_ip_enabled
+    hostedRunners[r.name] = entry
+  }
+
+  return { runnerGroups, hostedRunners }
 }
 
 async function listSecretNames(args) {
@@ -486,6 +530,15 @@ function seed(config, opts = {}) {
 
   if (config.orgSecrets) state.orgSecrets = normalizeOrgSecrets(config.orgSecrets)
 
+  if (config.runnerGroups) {
+    state.runnerGroups = {}
+    for (const n of Object.keys(config.runnerGroups)) state.runnerGroups[n] = normalizeRunnerGroup(config.runnerGroups[n])
+  }
+  if (config.hostedRunners) {
+    state.hostedRunners = {}
+    for (const n of Object.keys(config.hostedRunners)) state.hostedRunners[n] = normalizeHostedRunner(config.hostedRunners[n])
+  }
+
   if (opts.statePath) saveState(opts.statePath, state)
   console.log('seeded state for ' + (config.teams ? config.teams.length + ' teams and ' : '') + (config.repos || []).length + ' repos')
 }
@@ -546,6 +599,11 @@ async function resync(config, opts = {}) {
     importOpts.repos = repos.map((r) => r.name)
   }
   if (config.orgSecrets) only.push('secrets')
+  if (config.runnerGroups || config.hostedRunners) {
+    only.push('runners')
+    importOpts.runnerGroups = Object.keys(config.runnerGroups || {})
+    importOpts.hostedRunners = config.hostedRunners || {}
+  }
   if (only.length) importOpts.only = only
 
   const fresh = await importOrg(config.org, importOpts)
@@ -562,6 +620,22 @@ async function resync(config, opts = {}) {
 
   if (config.orgSecrets && fresh.orgSecrets) {
     for (const name of Object.keys(fresh.orgSecrets)) if (!(name in config.orgSecrets)) delete fresh.orgSecrets[name]
+  }
+
+  // state holds a runner the way the config spells it, so a resync of an org
+  // that matches its config leaves the next apply with nothing to do. a field
+  // the config leaves out is one apply never sets
+  for (const name of Object.keys(fresh.runnerGroups || {})) {
+    const cfg = config.runnerGroups[name]
+    const live = fresh.runnerGroups[name]
+    if (cfg.allowsPublicRepositories === undefined) delete live.allowsPublicRepositories
+    if (!cfg.repos) delete live.repos
+  }
+  for (const name of Object.keys(fresh.hostedRunners || {})) {
+    const cfg = config.hostedRunners[name]
+    const live = fresh.hostedRunners[name]
+    if (cfg.maximumRunners === undefined) delete live.maximumRunners
+    if (cfg.enableStaticIp === undefined) delete live.enableStaticIp
   }
 
   // tombstones for repos still marked deleted survive the resync, GitHub has
@@ -1962,6 +2036,11 @@ async function setRunnerGroupRepos(org, groupId, repoNames, dry) {
       body: { selected_repository_ids: ids }
     })
   }
+}
+
+async function listRunnerGroupRepos(org, groupId) {
+  const pages = JSON.parse(await gh(['api', `orgs/${org}/actions/runner-groups/${groupId}/repositories`, '--paginate', '--slurp']))
+  return pages.flatMap((p) => p.repositories).map((r) => r.name).sort()
 }
 
 async function listRunnerGroups(org) {
