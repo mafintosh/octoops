@@ -465,10 +465,21 @@ function filter(config, opts = {}) {
     }
   }
 
+  // a filtered config is written back out, so people go back to how a config
+  // spells them
+  if (out.people) {
+    for (const key of ['admins', 'members']) {
+      if (out[key]) out[key] = out[key].map((login) => writtenMember(login, out.people))
+    }
+    delete out.people
+  }
+
   return out
 }
 
 function seed(config, opts = {}) {
+  config = resolveNpmOrgs(normalizeMembers(config))
+  assertNpmResolved(config)
   const state = loadState(opts.statePath)
   const presets = config.presets || {}
 
@@ -529,6 +540,7 @@ function seed(config, opts = {}) {
   }
 
   if (config.orgSecrets) state.orgSecrets = normalizeOrgSecrets(config.orgSecrets)
+  if (config.npmOrgs) state.npmOrgs = normalizeNpmOrgs(config.npmOrgs)
 
   if (config.runnerGroups) {
     state.runnerGroups = {}
@@ -657,12 +669,15 @@ async function resync(config, opts = {}) {
         if (Object.keys(keep).length) kept[key] = keep
       }
     }
+    // npm orgs are not on GitHub either, so what an apply did there stays
+    if (old.npmOrgs) kept.npmOrgs = old.npmOrgs
     saveState(opts.statePath, kept)
   }
   seed(fresh, { ...opts, keepApps: true })
 }
 
 async function apply(config, opts = {}) {
+  config = resolveNpmOrgs(normalizeMembers(config))
   const dry = opts.dry === true
   if (config.enterprise) opts = { ...opts, enterprise: true }
   // values are prompted once per name per apply and reused across every target
@@ -771,6 +786,23 @@ async function apply(config, opts = {}) {
 
       if (teamsChanged) {
         state.teams = teamState
+        if (opts.statePath) saveState(opts.statePath, state)
+      }
+    }
+
+    // before repos, so that whoever a package is opened to is already in
+    if (config.npmOrgs || state.npmOrgs) {
+      const desired = normalizeNpmOrgs(config.npmOrgs || {})
+      const prevOrgs = state.npmOrgs || {}
+      for (const name of new Set([...Object.keys(desired), ...Object.keys(prevOrgs)])) {
+        if (!changed(desired[name], prevOrgs[name])) continue
+        await reconcileNpmOrg(name, desired[name] || {}, prevOrgs[name] || {}, dry)
+        if (dry) continue
+        // saved per org, a failure in the next one keeps this one's progress
+        const applied = { ...(state.npmOrgs || {}) }
+        if (desired[name]) applied[name] = desired[name]
+        else delete applied[name]
+        state.npmOrgs = applied
         if (opts.statePath) saveState(opts.statePath, state)
       }
     }
@@ -1080,8 +1112,21 @@ const ROOT_KEYS = new Set([
   'presets', 'defaults',
   'repos', 'teams', 'admins', 'members',
   'security', 'runnerGroups', 'hostedRunners', 'pruneOfflineRunners',
-  'apps', 'orgSecrets'
+  'apps', 'orgSecrets', 'npmOrgs',
+  // made by normalizeMembers, never written
+  'people'
 ])
+
+// everyone is turned into a list of npm usernames on load
+const NPM_ORG_KEYS = new Set(['members', 'everyone'])
+const NPM_ROLES = new Set(['developer', 'admin', 'owner'])
+const NPM_BLOCK_KEYS = new Set(['package', 'name', 'scope', 'trustedPublishing', 'maintainers', 'deprecated', 'access'])
+const NPM_ACCESS = new Set(['public', 'private'])
+// reconciled one key at a time, a change to one of these leaves the rest of
+// the block (publishers, maintainers, deprecation) alone
+const NPM_ACCESS_KEYS = ['access']
+// every npm org has this team and every member is on it
+const NPM_DEFAULT_TEAM = 'developers'
 
 const SECRET_VISIBILITY = new Set(['all', 'private', 'selected'])
 
@@ -1135,6 +1180,7 @@ function validateConfig(config, warn = warnStderr) {
   for (const k of Object.keys(config)) {
     if (!ROOT_KEYS.has(k)) warn('unknown property "' + k + '" at config root' + suggest(k, ROOT_KEYS, null))
   }
+  validateNpmOrgs(config, warn)
   for (const raw of config.repos || []) {
     for (const k of Object.keys(raw)) {
       if (!REPO_KEYS.has(k)) warn('unknown property "' + k + '" on repo "' + (raw.name || '?') + '"' + suggest(k, REPO_KEYS, REPO_ALIASES))
@@ -1144,6 +1190,7 @@ function validateConfig(config, warn = warnStderr) {
       warn('"renamedFrom" on repo "' + raw.name + '" equals its name and is ignored')
     }
     validateSecretNames(raw.secrets, 'repo "' + (raw.name || '?') + '"')
+    if (raw.deleted !== true) validateNpmBlock(raw, config, warn)
     if (raw.deleted !== true) {
       // apps can arrive through a defaults pack, so check the merged entry
       const where = 'repo "' + (raw.name || '?') + '"'
@@ -1178,6 +1225,53 @@ function validateConfig(config, warn = warnStderr) {
       if (!DEFAULTS_KEYS.has(k)) warn('unknown property "' + k + '" on defaults "' + name + '"' + suggest(k, DEFAULTS_KEYS, null))
     }
     validateMerging(entry && entry.merging, 'defaults "' + name + '"', warn)
+  }
+}
+
+function validateNpmOrgs(config, warn = warnStderr) {
+  const npmOrgs = config.npmOrgs
+  if (npmOrgs === undefined) return
+  if (!npmOrgs || typeof npmOrgs !== 'object' || Array.isArray(npmOrgs)) throw new Error('npmOrgs must be an object keyed by npm org name')
+  assertNpmResolved(config)
+
+  for (const org of Object.keys(npmOrgs)) {
+    const where = 'npmOrgs "' + org + '"'
+    if (!/^[a-z0-9][a-z0-9._-]*$/.test(org)) throw new Error(where + ' is not an npm org name, write it without the "@"')
+    const entry = npmOrgs[org]
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw new Error(where + ' must be an object like { "everyone": true, "members": [...] }')
+    for (const k of Object.keys(entry)) {
+      if (!NPM_ORG_KEYS.has(k)) warn('unknown property "' + k + '" in ' + where + suggest(k, NPM_ORG_KEYS, null))
+    }
+
+    if (entry.members === undefined) continue
+    if (!Array.isArray(entry.members)) throw new Error('members of ' + where + ' must be a list like [{ "username": "alice", "role": "owner" }]')
+    const seen = new Set()
+    for (const m of entry.members) {
+      if (!m || typeof m !== 'object' || typeof m.username !== 'string' || !m.username) throw new Error('members of ' + where + ' must be objects with a "username"')
+      if (!NPM_ROLES.has(m.role)) throw new Error('member "' + m.username + '" of ' + where + ' needs a "role" of developer, admin or owner')
+      if (seen.has(m.username)) throw new Error('member "' + m.username + '" is listed twice in ' + where)
+      seen.add(m.username)
+    }
+  }
+}
+
+// the block as apply will see it: defaults merged, and a legacy bare preset
+// name looked up. "$ref"s are resolved before this runs
+function validateNpmBlock(raw, config, warn = warnStderr) {
+  let block = resolveDefaults(raw, config.defaults).npm
+  if (typeof block === 'string') block = (config.presets || {})[block]
+  if (!block || typeof block !== 'object') return
+
+  for (const npm of Array.isArray(block) ? block : [block]) {
+    if (!npm || typeof npm !== 'object') continue
+    const pkg = npmPackageName(npm, raw.name || '?')
+    const where = 'npm package "' + pkg + '" on repo "' + (raw.name || '?') + '"'
+    for (const k of Object.keys(npm)) {
+      if (!NPM_BLOCK_KEYS.has(k)) warn('unknown property "' + k + '" in ' + where + suggest(k, NPM_BLOCK_KEYS, null))
+    }
+    if (npm.access !== undefined && !NPM_ACCESS.has(npm.access)) throw new Error('access of ' + where + ' must be "public" or "private"')
+    const scope = npmScope(pkg)
+    if (npm.access === 'private' && !scope) throw new Error(where + ' is unscoped, only a scoped package can be private')
   }
 }
 
@@ -1232,7 +1326,21 @@ function lint(configPath) {
     }
   }
 
+  lintNpmOrgs(loaded, problems)
+
   return problems
+}
+
+// two files that both hold the roster of an npm org would each undo what the
+// other applied
+function lintNpmOrgs(loaded, problems) {
+  const rosters = new Map()
+  for (const { file, config } of loaded) {
+    for (const org of Object.keys(config.npmOrgs || {})) {
+      if (rosters.has(org)) problems.push({ file, level: 'error', message: 'npm org "' + org + '" is also declared in ' + path.relative(process.cwd(), rosters.get(org)) + ', keep it in one file' })
+      else rosters.set(org, file)
+    }
+  }
 }
 
 // the repo entries exactly as apply sees them, with extends, defaults and
@@ -1310,7 +1418,149 @@ function editDistance(a, b) {
 }
 
 function loadConfig(configPath) {
-  return expandPresets(loadConfigInner(path.resolve(configPath), new Set()))
+  const raw = loadConfigInner(path.resolve(configPath), new Set())
+  if (raw.people !== undefined) throw new Error('people is derived from admins and members, do not write it')
+  return resolveNpmOrgs(normalizeMembers(expandPresets(raw)))
+}
+
+// an npm org names people the way everything else in a config does, by
+// GitHub login. this swaps each for the npm username on their member record,
+// so that apply and state only ever see npm usernames. "everyone" becomes
+// the npm username of every member who has one and is not listed by name.
+// someone listed by name whom the member list does not know, or knows
+// without an npm username, cannot be put in an npm org, and saying so beats
+// leaving them out quietly
+const NPM_RESOLVED = Symbol('npm usernames resolved')
+
+function resolveNpmOrgs(config) {
+  const npmOrgs = config.npmOrgs
+  if (!npmOrgs || typeof npmOrgs !== 'object' || Array.isArray(npmOrgs)) return config
+  if (config[NPM_RESOLVED] || !config.people) return config
+
+  const out = {}
+  for (const org of Object.keys(npmOrgs)) {
+    const entry = npmOrgs[org]
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      out[org] = entry
+      continue
+    }
+    const where = 'members of npmOrgs "' + org + '"'
+    const named = new Set()
+    out[org] = { ...entry }
+    if (Array.isArray(entry.members)) {
+      out[org].members = entry.members.map((m) => {
+        if (!m || typeof m !== 'object' || typeof m.username !== 'string') return m
+        const npm = config.people[m.username.toLowerCase()]
+        if (npm === undefined) throw new Error('"' + m.username + '" in ' + where + ' is not in the members of the org')
+        if (npm === null) throw new Error('"' + m.username + '" in ' + where + ' has no npm username on their member record')
+        named.add(npm)
+        return { ...m, username: npm }
+      })
+    }
+    if (entry.everyone !== undefined && typeof entry.everyone !== 'boolean') throw new Error('everyone of npmOrgs "' + org + '" must be true or false')
+    if (entry.everyone === true) {
+      out[org].everyone = [...new Set(Object.values(config.people).filter((npm) => npm && !named.has(npm)))].sort()
+    } else {
+      delete out[org].everyone
+    }
+  }
+  return { ...config, npmOrgs: out, [NPM_RESOLVED]: true }
+}
+
+// without the member list a login cannot be turned into an npm username
+function assertNpmResolved(config) {
+  const npmOrgs = config.npmOrgs
+  if (!npmOrgs || typeof npmOrgs !== 'object' || config[NPM_RESOLVED]) return
+  for (const org of Object.keys(npmOrgs)) {
+    const entry = npmOrgs[org]
+    if (!entry || typeof entry !== 'object' || (!entry.members && !entry.everyone)) continue
+    throw new Error('npmOrgs "' + org + '" names people, and this file has no members list to look them up in. Declare it in the file that lists the members of the org')
+  }
+}
+
+const NPM_USERNAME = /^[a-z0-9][a-z0-9._-]*$/
+const MEMBER_KEYS = new Set(['github', 'npm', 'role'])
+const MEMBER_ROLES = new Set(['admin', 'member'])
+
+// one person of the org. a string is someone whose npm username is their
+// GitHub login, the record is for when they differ, or when there is no npm
+// account at all. everywhere else a config names a person, it is by their
+// GitHub login
+function memberRecord(entry, where) {
+  // npm usernames are lower case, GitHub logins keep the case they were typed in
+  if (typeof entry === 'string' && entry) return { github: entry, npm: entry.toLowerCase() }
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry) || typeof entry.github !== 'string' || !entry.github) {
+    throw new Error(where + ' must list GitHub logins, or records like { "github": "login", "npm": "username" }')
+  }
+  for (const k of Object.keys(entry)) {
+    if (!MEMBER_KEYS.has(k)) throw new Error('unknown property "' + k + '" on member "' + entry.github + '" in ' + where + suggest(k, MEMBER_KEYS, null))
+  }
+  if (entry.npm !== undefined && (typeof entry.npm !== 'string' || !NPM_USERNAME.test(entry.npm))) {
+    throw new Error('npm of member "' + entry.github + '" in ' + where + ' must be an npm username (lowercase), leave it out for someone without one')
+  }
+  if (entry.role !== undefined && !MEMBER_ROLES.has(entry.role)) {
+    throw new Error('role of member "' + entry.github + '" in ' + where + ' must be "admin" or "member"')
+  }
+  return { github: entry.github, npm: entry.npm === undefined ? null : entry.npm, role: entry.role }
+}
+
+function addPerson(people, record, where) {
+  const key = record.github.toLowerCase()
+  if (people[key] !== undefined && people[key] !== record.npm) {
+    const names = [people[key], record.npm].map((n) => (n === null ? 'none' : '"' + n + '"'))
+    throw new Error('member "' + record.github + '" has two npm usernames, ' + names.join(' and ') + ' (' + where + ')')
+  }
+  people[key] = record.npm
+}
+
+// the shortest way to write a person: the login alone when npm has the same
+// name, a record otherwise
+function writtenMember(login, people) {
+  const npm = people[login.toLowerCase()]
+  if (npm === login.toLowerCase()) return login
+  return npm ? { github: login, npm } : { github: login }
+}
+
+// folds member records down to what the rest of octoops has always worked
+// with, lists of GitHub logins, and keeps who is who elsewhere next to them
+// as "people": GitHub login in lower case to npm username, null for none
+function normalizeMembers(config) {
+  // people is only ever made here, a config that has it has been through
+  if (config.people !== undefined) return config
+  if (config.admins === undefined && config.members === undefined) return config
+
+  const people = {}
+  const out = { ...config }
+  // a record can say its own role, so one list can hold everybody. the two
+  // lists of logins are still what the rest of octoops reads, and what state
+  // holds, so a config moved from "admins" to records reads the same state.
+  // a list that names no admin leaves the admins unmanaged, as before
+  const lists = { admins: [], members: [] }
+  const said = new Map()
+  for (const key of ['admins', 'members']) {
+    if (config[key] === undefined) continue
+    if (!Array.isArray(config[key])) throw new Error(key + ' must be a list')
+    const implied = key === 'admins' ? 'admin' : 'member'
+    for (const entry of config[key]) {
+      const r = memberRecord(entry, key)
+      addPerson(people, r, key)
+      const role = r.role || implied
+      const id = r.github.toLowerCase()
+      // someone in both plain lists is as old as the two lists. a record
+      // that says a role is a statement, and two of those cannot disagree
+      const before = said.get(id)
+      const clash = before && before.role !== role && (before.explicit || r.role !== undefined)
+      if (clash || (key === 'admins' && r.role === 'member')) {
+        throw new Error('"' + r.github + '" is an admin in one place and a member in another')
+      }
+      said.set(id, { role, explicit: r.role !== undefined || !!(before && before.explicit) })
+      lists[role === 'admin' ? 'admins' : 'members'].push(r.github)
+    }
+  }
+  if (config.members !== undefined) out.members = lists.members
+  if (config.admins !== undefined || lists.admins.length) out.admins = lists.admins
+  out.people = people
+  return out
 }
 
 function expandIncludes(configPath) {
@@ -1322,7 +1572,7 @@ function expandIncludesInner(configPath, seen) {
   const raw = JSON.parse(fs.readFileSync(configPath, 'utf-8'))
   if (!raw.includes) return [configPath]
 
-  const FORBIDDEN = ['org', 'repos', 'teams', 'admins', 'members', 'security', 'runnerGroups', 'hostedRunners', 'pruneOfflineRunners', 'enterprise', 'extends', 'presets', 'defaults']
+  const FORBIDDEN = ['org', 'repos', 'teams', 'admins', 'members', 'security', 'runnerGroups', 'hostedRunners', 'pruneOfflineRunners', 'enterprise', 'extends', 'presets', 'defaults', 'npmOrgs']
   for (const k of FORBIDDEN) {
     if (k in raw) throw new Error('manifest ' + configPath + ' has both "includes" and "' + k + '" — manifests are orchestration-only')
   }
@@ -3217,11 +3467,17 @@ async function getDeploymentBranchPolicies(org, name, env) {
   return res.branch_policies || []
 }
 
-async function ensureNpmPackage(pkg, dry) {
+async function ensureNpmPackage(pkg, dry, access) {
+  // a private package answers nobody but its readers, without a login it
+  // looks missing and the placeholder below would be published over it
+  const restricted = access === 'private'
+  const blind = restricted && dry && !(await npmUser())
+  if (restricted && !dry) await ensureNpmLogin()
+
   const res = await npm(['view', pkg, 'name'], { allowFailure: true })
   if (res.code === 0 && res.stdout && res.stdout.trim() === pkg) return
 
-  print(dry, 'npm-publish', pkg, 'placeholder 0.0.0')
+  print(dry, 'npm-publish', pkg, 'placeholder 0.0.0' + (restricted ? ', restricted' : '') + (blind ? ', unless it exists (not logged in to npm, cannot tell)' : ''))
   if (dry) return
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'octoops-'))
@@ -3230,7 +3486,7 @@ async function ensureNpmPackage(pkg, dry) {
       path.join(tmp, 'package.json'),
       JSON.stringify({ name: pkg, version: '0.0.0' })
     )
-    await run('npm', ['publish', '--access', 'public'], { cwd: tmp, interactive: true })
+    await run('npm', ['publish', '--access', restricted ? 'restricted' : 'public'], { cwd: tmp, interactive: true })
   } finally {
     fs.rmSync(tmp, { recursive: true })
   }
@@ -3249,11 +3505,12 @@ async function reconcileNpmBlock(org, repo, prev, dry, done) {
       const pkg = npmPackageName(npm, repo.name)
       const was = prevs.find((p) => npmPackageName(p, repo.name) === pkg)
       if (was && !changed(npm, was)) continue
-      await reconcileNpm(org, repo.name, npm, dry, trust)
+      await reconcileNpm(org, repo.name, npm, was, dry, trust)
     }
     // a package gone from the config keeps nothing an apply set up for it.
     // maintainers and deprecation stay, a package needs an owner and the
-    // deprecation was meant for its users, but publishers are revoked
+    // deprecation was meant for its users, but publishers are revoked.
+    // access stays as well, it still needs its readers
     const desired = new Set(npms.map((n) => npmPackageName(n, repo.name)))
     for (const was of prevs) {
       const pkg = npmPackageName(was, repo.name)
@@ -3291,7 +3548,32 @@ function desiredTrustedPublishers(org, repoName, tp, registry = 'npm') {
   return desired
 }
 
-async function reconcileNpm(org, repoName, npm, dry, trust) {
+// access is diffed against state on its own.
+// the rest of the block is one unit, as it always was: a change to any of it
+// reconciles publishers, maintainers and deprecation together
+async function reconcileNpm(org, repoName, npm, was, dry, trust) {
+  const pkg = npmPackageName(npm, repoName)
+  let ensured = false
+  const ensure = async () => {
+    if (ensured) return
+    ensured = true
+    await ensureNpmPackage(pkg, dry, npm.access)
+  }
+
+  // access first: until it is set, what the org may do to a new private
+  // package is whatever npm gives by default, so nothing goes in between
+  await reconcileNpmAccess(pkg, npm, was || {}, dry, ensure)
+  if (was && !changed(npmWithoutAccess(npm), npmWithoutAccess(was))) return true
+  return reconcileNpmPackage(org, repoName, npm, dry, trust, ensure)
+}
+
+function npmWithoutAccess(npm) {
+  const out = {}
+  for (const k of Object.keys(npm)) if (!NPM_ACCESS_KEYS.includes(k)) out[k] = npm[k]
+  return out
+}
+
+async function reconcileNpmPackage(org, repoName, npm, dry, trust, ensure) {
   const pkg = npmPackageName(npm, repoName)
   const tp = npm.trustedPublishing
   // publishers still in state were set up by an earlier apply. the entry no
@@ -3301,7 +3583,7 @@ async function reconcileNpm(org, repoName, npm, dry, trust) {
   if (!tp && !npm.maintainers && npm.deprecated === undefined && !dropping) return true
 
   // a package that only loses its publishers exists already, no need to look
-  if (!dropping || npm.maintainers || npm.deprecated !== undefined) await ensureNpmPackage(pkg, dry)
+  if (!dropping || npm.maintainers || npm.deprecated !== undefined) await ensure()
 
   let ok = true
   if (npm.maintainers) {
@@ -3327,6 +3609,126 @@ async function reconcileNpm(org, repoName, npm, dry, trust) {
   trust[pkg] = trackPublishers(current, trust[pkg], created)
 
   return ok
+}
+
+function npmScope(pkg) {
+  return pkg[0] === '@' && pkg.includes('/') ? pkg.slice(1, pkg.indexOf('/')) : null
+}
+
+// whether a package is private. state decides what changed, nothing is read
+// back from the registry. taking the key out of the config leaves the
+// registry as it is.
+// a private package is for the whole npm org to install and for nobody new
+// to publish: every org has a team with all its members on it, and that team
+// is given read-only. said outright, since what npm gives that team on a new
+// package is more than reading
+async function reconcileNpmAccess(pkg, npm, was, dry, ensure) {
+  // an unscoped package is public and cannot be anything else, npm has no
+  // status to set on it
+  if (npm.access === undefined || npm.access === was.access || npmScope(pkg) === null) return
+
+  await ensure()
+
+  print(dry, 'npm-access', pkg, npm.access)
+  if (!dry) await run('npm', ['access', 'set', 'status=' + npm.access, pkg], { interactive: true })
+  if (npm.access !== 'private') return
+
+  const everyone = npmScope(pkg) + ':' + NPM_DEFAULT_TEAM
+  print(dry, 'npm-grant', pkg, everyone + ' -> read-only')
+  if (!dry) await run('npm', ['access', 'grant', 'read-only', everyone, pkg], { interactive: true })
+}
+
+// sorted so that reordering the config is not a change
+function normalizeNpmOrgs(npmOrgs) {
+  const out = {}
+  for (const org of Object.keys(npmOrgs).sort()) {
+    const entry = npmOrgs[org] || {}
+    const norm = {}
+    if (entry.members) {
+      norm.members = {}
+      for (const m of entry.members.slice().sort((a, b) => (a.username < b.username ? -1 : 1))) norm.members[m.username] = m.role
+    }
+    if (Array.isArray(entry.everyone) && entry.everyone.length) norm.everyone = entry.everyone.slice().sort()
+    if (Object.keys(norm).length) out[org] = norm
+  }
+  return out
+}
+
+// who is in one npm org. like everything an apply records, someone in state
+// and no longer in the config is removed
+async function reconcileNpmOrg(org, want, prev, dry) {
+  const members = want.members || {}
+  const prevMembers = prev.members || {}
+  const everyone = (want.everyone || []).filter((u) => !members[u])
+  const prevEveryone = new Set(prev.everyone || [])
+  const staying = new Set([...Object.keys(members), ...everyone])
+  const leaving = [...new Set([...Object.keys(prevMembers), ...prevEveryone])].filter((u) => !staying.has(u))
+
+  // whoever runs the apply is never removed or demoted, that is how an org
+  // ends up with nobody left to fix it
+  const risky = leaving.length || Object.keys(prevMembers).some((u) => members[u] !== prevMembers[u])
+  const me = risky ? await npmUser() : ''
+
+  for (const user of Object.keys(members)) {
+    if (prevMembers[user] === members[user]) continue
+    if (user === me && prevMembers[user] === 'owner') {
+      print(dry, 'npm-keep-self', org, user + ' (would become ' + members[user] + ' but caller)')
+      continue
+    }
+    print(dry, 'npm-org-set', org, user + ' -> ' + members[user])
+    if (!dry) await run('npm', ['org', 'set', org, user, members[user]], { interactive: true })
+  }
+
+  // everyone else joins as a developer. someone the org already has keeps
+  // the role they have there: it may be one this config does not name, and
+  // setting it would take it away
+  const joining = everyone.filter((u) => !prevEveryone.has(u))
+  // a role an earlier apply gave by name is this config's to take back
+  for (const user of joining.filter((u) => prevMembers[u])) {
+    if (prevMembers[user] === 'developer') continue
+    if (user === me && prevMembers[user] === 'owner') {
+      print(dry, 'npm-keep-self', org, user + ' (would become developer but caller)')
+      continue
+    }
+    print(dry, 'npm-org-set', org, user + ' -> developer')
+    if (!dry) await run('npm', ['org', 'set', org, user, 'developer'], { interactive: true })
+  }
+  const unseen = joining.filter((u) => !prevMembers[u])
+  if (unseen.length) {
+    const roster = dry ? null : await listNpmOrg(org)
+    for (const user of unseen) {
+      if (roster && roster[user]) continue
+      print(dry, 'npm-org-set', org, user + ' -> developer' + (dry ? ', unless already a member' : ''))
+      if (!dry) await run('npm', ['org', 'set', org, user, 'developer'], { interactive: true })
+    }
+  }
+
+  for (const user of leaving) {
+    if (user === me) {
+      print(dry, 'npm-keep-self', org, user + ' (would remove but caller)')
+      continue
+    }
+    print(dry, 'npm-org-rm', org, user)
+    if (!dry) await run('npm', ['org', 'rm', org, user], { interactive: true })
+  }
+}
+
+async function listNpmOrg(org) {
+  const out = await npm(['org', 'ls', org, '--json'])
+  const parsed = out ? JSON.parse(out) : null
+  // without the roster someone could be demoted, so no guessing
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('npm org ls ' + org + ' did not print a roster')
+  return parsed
+}
+
+// the npm username of whoever is logged in, empty when nobody is. asked once
+let npmUserName = null
+
+function npmUser() {
+  if (!npmUserName) {
+    npmUserName = run('npm', ['whoami'], { allowFailure: true }).then((res) => (res.code === 0 ? res.stdout.trim() : ''))
+  }
+  return npmUserName
 }
 
 // revokes every publisher bound to this repo and drops the package from state.
@@ -3434,7 +3836,7 @@ async function reconcileNpmTrust(org, repo, prev, dry, done, opts) {
       // window. its entry and clock stay, lifting the deprecation makes it
       // overdue at once and the next apply judges it
       if (npm.deprecated) continue
-      await checkNpmTrust(pkg, `${org}/${repo.name}`, desired, trust, dry, opts)
+      await checkNpmTrust(pkg, `${org}/${repo.name}`, desired, trust, dry, { ...opts, restricted: npm.access === 'private' })
     }
   }
 
@@ -3457,7 +3859,7 @@ async function checkNpmTrust(pkg, repository, desired, trust, dry, opts) {
 
   let packument
   try {
-    packument = await fetchPackument(pkg)
+    packument = opts.restricted ? await viewPackument(pkg, dry) : await fetchPackument(pkg)
   } catch (err) {
     // a registry hiccup is no reason to guess, the next apply looks again
     print(dry, 'npm-trust-skip', pkg, 'could not read registry: ' + err.message)
@@ -3597,6 +3999,25 @@ async function fetchPackument(pkg) {
   if (res.status === 404) return null
   if (!res.ok) throw new Error('registry returned ' + res.status)
   return res.json()
+}
+
+// a private package is not served to an anonymous fetch, so it is read
+// through npm, which is logged in. npm view only gives the latest version,
+// that is enough to see a trusted publish as long as it is the last one
+async function viewPackument(pkg, dry) {
+  if (dry && !(await npmUser())) throw new Error('private package, not logged in to npm')
+  if (!dry) await ensureNpmLogin()
+
+  const res = await npm(['view', pkg, '--json'], { allowFailure: true })
+  if (res.code !== 0) {
+    if (/404|E404|not found/i.test(res.stderr + res.stdout)) return null
+    throw new Error('npm view ' + pkg + ' failed: ' + res.stderr)
+  }
+
+  const parsed = JSON.parse(res.stdout)
+  const latest = Array.isArray(parsed) ? parsed[parsed.length - 1] : parsed
+  if (!latest || !latest.version) return null
+  return { time: latest.time || {}, versions: { [latest.version]: { _npmUser: latest._npmUser, dist: latest.dist } } }
 }
 
 // the registry marks a version published through a trusted publisher on its
