@@ -12,7 +12,7 @@ function fixture(t) {
   const gh = path.join(dir, 'gh')
   const remote = path.join(dir, 'remote.json')
   const calls = path.join(dir, 'calls')
-  const statePath = path.join(dir, 'members.state.json')
+  const statePath = path.join(dir, 'engineering.state.json')
   const ref = { id: 123, from: 'old-team', to: 'new-team' }
   const team = { name: ref.to, privacy: 'closed', members: [{ username: 'alice', role: 'member' }] }
   const config = { org: 'example', teams: [{ ...team, renamedFrom: ref.from }] }
@@ -40,6 +40,22 @@ function fixture(t) {
         args[3].startsWith('query=query(') && args[5] === 'org=example' &&
         args[7] === 'from=old-team' && args[9] === 'to=new-team') {
       console.log(JSON.stringify({ data: { organization: { databaseId: 7, ...data } } }))
+    } else if (args[1] === 'orgs/example/teams/new-team/repos/example/project' && args[2] === '-H') {
+      assert.deepEqual(args,['api',args[1],'-H','Accept: application/vnd.github.v3.repository+json'])
+      if (data.target) console.log(JSON.stringify({role_name:'write'}))
+      else { console.error('HTTP 404: Not Found'); process.exit(1) }
+    } else if (args[1] === 'orgs/example/teams/old-team') {
+      assert.deepEqual(args,['api',args[1]])
+      if (data.source) console.log(JSON.stringify(data.source))
+      else { console.error('HTTP 404: Not Found'); process.exit(1) }
+    } else if (args[1] === 'repos/example/project/environments/release') {
+      assert.deepEqual(args, ['api', 'repos/example/project/environments/release'])
+      console.log(JSON.stringify({protection_rules:[{type:'required_reviewers',prevent_self_review:true,
+        reviewers:[{type:'Team',reviewer:data.target || data.source}]}]}))
+    } else if (data.rejectGrant && args[1] === 'orgs/example/teams/new-team/repos/example/project') {
+      assert.deepEqual(args, ['api',args[1],'--method','PUT','-f','permission=push'])
+      console.error('HTTP 422: Validation Failed')
+      process.exit(1)
     } else {
       assert.deepEqual(args, ['api','organizations/7/team/123','--method','PATCH','--input','-'])
       assert.deepEqual(JSON.parse(fs.readFileSync(0)), {name:'new-team'})
@@ -119,56 +135,51 @@ test('ambiguous identity, overlapping declarations and contradictory state fail 
   assert.deepEqual(JSON.parse(fs.readFileSync(f.statePath)), f.previous)
 })
 
-test('separate consumer state follows team grants and reviewers without touching the repository', async (t) => {
+test('independent files use the native grant and reviewer after a rename', async (t) => {
   const f = fixture(t)
-  f.write(path.join(f.dir, 'members.json'), f.config)
-  const roster = { ...f.config }
-  delete f.config.teams
-  const prior = {
-    exists: true,
-    teams: [{ name: 'old-team', permission: 'write' }],
-    environments: [{ name: 'release', reviewers: [{ team: 'old-team' }] }],
-    rulesets: [{ name: 'old-team', bypassActors: [{ team: 'old-team' }, { username: 'old-team' }] }]
+  const rosterPath = path.join(f.dir, 'engineering.json')
+  f.write(rosterPath, f.config)
+  await apply(loadConfig(rosterPath), { statePath: f.statePath, configPath: rosterPath })
+  for (const filename of ['access.json', 'repos.json']) {
+    const directory = path.join(f.dir, filename + '-only')
+    fs.mkdirSync(directory)
+    // A sibling lookup, even for the formerly conventional filename, would fail.
+    fs.writeFileSync(path.join(directory, 'members.json'), '{')
+    fs.writeFileSync(path.join(directory, 'members.state.json'), '{')
+    const repoPath = path.join(directory, filename)
+    const statePath = repoPath.replace(/\.json$/, '.state.json')
+    const settings = (slug) => ({
+      teams: [{ name: slug, permission: 'write' }],
+      environments: [{ name: 'release', preventSelfReview: true, reviewers: [{ team: slug }] }]
+    })
+    f.write(repoPath, {
+      org: 'example',
+      enterprise: true,
+      repos: [{ name: 'project', ...settings('new-team') }]
+    })
+    f.write(statePath, { 'example/project': { exists: true, ...settings('old-team') } })
+    assert.deepEqual(lint(repoPath), [])
+    await apply(loadConfig(repoPath), { statePath, configPath: repoPath })
+    const recorded = JSON.parse(fs.readFileSync(statePath))['example/project']
+    assert.deepEqual(recorded.teams, settings('new-team').teams)
+    assert.deepEqual(recorded.environments, settings('new-team').environments)
   }
-  f.config.repos = [
-    {
-      name: 'project',
-      teams: [{ name: 'new-team', permission: 'write' }],
-      environments: [{ name: 'release', reviewers: [{ team: 'new-team' }] }],
-      rulesets: [
-        { name: 'old-team', bypassActors: [{ team: 'new-team' }, { username: 'old-team' }] }
-      ]
-    }
-  ]
-  const configPath = path.join(f.dir, 'repos.json')
-  f.write(configPath, f.config)
-  const repoConfig = loadConfig(configPath)
-  assert.equal(repoConfig.teams, undefined)
-  assert.deepEqual(lint(configPath), [])
-  const repoState = path.join(f.dir, 'repos.state.json')
-  const run = () => apply(repoConfig, { statePath: repoState, configPath })
-  f.write(repoState, { 'example/project': prior })
-  await assert.rejects(run(), /before its consumers/)
-  await apply(roster, { statePath: f.statePath, configPath: path.join(f.dir, 'members.json') })
-  await run()
-  const result = JSON.parse(fs.readFileSync(repoState))['example/project']
-  assert.deepEqual(result.teams, f.config.repos[0].teams)
-  assert.deepEqual(result.environments, f.config.repos[0].environments)
-  assert.deepEqual(result.rulesets, f.config.repos[0].rulesets)
   assert.equal(fs.readFileSync(f.calls, 'utf8'), 'PATCH\n')
 })
 
-test('a repository cannot import rename identities from another organization', async (t) => {
+test('rejected replacement grants preserve the previously managed grant', async (t) => {
   const f = fixture(t)
-  const roster = path.join(f.dir, 'members.json')
-  f.write(roster, f.config)
-  const foreign = {
-    org: 'other',
-    repos: [{ name: 'repo', teams: [{ name: 'old-team', permission: 'read' }] }]
+  const original = {
+    'example/project': { exists: true, teams: [{ name: 'old-team', permission: 'write' }] }
   }
-  const statePath = path.join(f.dir, 'foreign.state.json')
-  f.write(statePath, { 'other/repo': { exists: true, teams: foreign.repos[0].teams } })
-  await apply(foreign, { configPath: path.join(f.dir, 'repos.json'), statePath })
+  f.write(f.statePath, original)
+  f.write(f.remote, { source: f.source, target: null, rejectGrant: true })
+  const repo = { name: 'project', teams: [{ name: 'new-team', permission: 'write' }] }
+  await assert.rejects(apply({ org: 'example', repos: [repo] }, { statePath: f.statePath }), /422/)
+  assert.deepEqual(
+    JSON.parse(fs.readFileSync(f.statePath))['example/project'].teams,
+    original['example/project'].teams
+  )
   assert.equal(fs.readFileSync(f.calls, 'utf8'), '')
 })
 

@@ -851,7 +851,7 @@ Org teams are reconciled before repos. Parent teams should come before children 
 }
 ```
 
-Use the new name in the team roster and wherever that team is referenced. Keep the existing members and roles in the roster. The config declaring the destination team performs the rename. For sibling `members.json` and `repos.json` files, apply the roster first. OctoOps records the original GitHub team ID in roster state before renaming. The repository apply reads relevant rename declarations and recorded IDs from that roster automatically. A dry run previews changes without writing state. Remove `renamedFrom` once all affected state files reflect the new slug. Update external references such as CODEOWNERS separately.
+Apply the config containing the team entry first. OctoOps records the original team ID in that config's state and uses GitHub's native team update to change its name. The team keeps its members and grants. Update references such as repository permissions and CODEOWNERS to the new slug. Config filenames are arbitrary. A dry run previews the rename without writing state.
 
 ### Add individual collaborators to a repo
 

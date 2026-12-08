@@ -745,24 +745,8 @@ async function apply(config, opts = {}) {
     invalidated: new Set(),
     installations: new Map()
   }
-  const configPath = opts.configPath || opts.statePath?.replace(/\.state\.json$/, '.json')
-  const declaredRenames = validateConfig(config, warnStderr, configPath)
-  const state = declaredRenames.length ? readRenameState(opts.statePath) : loadState(opts.statePath)
-  const usedTeams = new Set()
-  if (declaredRenames.some((rename) => !rename.owned)) {
-    const collect = (entry, field) => {
-      if (entry[field]) usedTeams.add(slugify(entry[field]))
-    }
-    for (const raw of config.repos || []) {
-      teamReferences(resolve(resolveDefaults(raw, config.defaults), config.presets || {}), collect)
-      teamReferences(state[config.org + '/' + raw.name] || {}, collect)
-    }
-  }
-  const renames = declaredRenames.filter(({ owned, from, to }) => {
-    if (owned) return true
-    // Even a removed grant needs the current slug when reconciling old state.
-    return [from, to].some((slug) => usedTeams.has(slug))
-  })
+  const renames = validateConfig(config)
+  const state = renames.length ? readRenameState(opts.statePath) : loadState(opts.statePath)
 
   if (opts.audit) {
     const dir = path.join(process.cwd(), 'audits')
@@ -780,14 +764,10 @@ async function apply(config, opts = {}) {
     let renamedTeams
     if (renames.length) {
       const before = JSON.stringify(state)
-      const rosterState = renames.some(({ owned }) => !owned)
-        ? readRenameState(path.join(path.dirname(configPath), 'members.state.json'))
-        : state
       renamedTeams = await applyTeamRenames(
         config,
         renames,
         state,
-        rosterState,
         dry,
         gh,
         print,
@@ -1315,30 +1295,10 @@ function warnStderr(msg) {
 
 const MERGING_KEYS = new Set(['squashOnly', 'deleteBranchOnMerge', 'squashMessage'])
 
-function validateConfig(config, warn = warnStderr, configPath) {
-  const renames = []
-  function addTeam(team, owned) {
-    if (team.renamedFrom !== undefined)
-      renames.push({ from: team.renamedFrom, to: slugify(team.name), owned })
-  }
-  for (const team of config.teams || []) addTeam(team, true)
-  // The usual split layout gives repos.json its own state file. Read only
-  // rename declarations relevant to its team references from the sibling roster.
-  if (config.repos?.length && configPath && path.basename(configPath) === 'repos.json') {
-    const source = path.join(path.dirname(configPath), 'members.json')
-    if (fs.statSync(source, { throwIfNoEntry: false })) {
-      const roster = loadConfig(source)
-      if (roster.org === config.org && config.org) {
-        const owned = new Set((config.teams || []).map((team) => slugify(team.name)))
-        for (const team of roster.teams || []) {
-          if (team.renamedFrom === undefined) continue
-          const slug = slugify(team.name)
-          if (owned.has(slug)) throw new Error('Team is also owned by ' + source + ': ' + team.name)
-          addTeam(team, false)
-        }
-      }
-    }
-  }
+function validateConfig(config, warn = warnStderr) {
+  const renames = (config.teams || [])
+    .filter((team) => team.renamedFrom !== undefined)
+    .map((team) => ({ from: team.renamedFrom, to: slugify(team.name), name: team.name }))
   if (renames.length) {
     validateTeamRenames(renames)
     const retired = new Set(renames.map((rename) => rename.from))
@@ -1488,7 +1448,7 @@ function lint(configPath) {
   for (const file of expandIncludes(configPath)) {
     try {
       const config = loadConfig(file)
-      validateConfig(config, (message) => problems.push({ file, level: 'warning', message }), file)
+      validateConfig(config, (message) => problems.push({ file, level: 'warning', message }))
       // unknown defaults and old-style preset names only surface on resolve
       for (const raw of config.repos || []) {
         if (raw.deleted !== true)
@@ -3136,6 +3096,15 @@ async function reconcileTopics(org, name, topics, dry) {
     })
 }
 
+async function readOptionalTeamResource(args) {
+  try {
+    return JSON.parse(await gh(args))
+  } catch (err) {
+    if (/HTTP 404\b/.test(err.message)) return null
+    throw err
+  }
+}
+
 async function reconcileTeams(org, name, desired, prev, dry) {
   const prevMap = new Map(
     (prev || []).map((t) => [slugify(t.name), PERMISSIONS[t.permission] || t.permission])
@@ -3144,12 +3113,28 @@ async function reconcileTeams(org, name, desired, prev, dry) {
     desired.map((t) => [slugify(t.name), PERMISSIONS[t.permission] || t.permission])
   )
 
+  const replacing =
+    [...prevMap.keys()].some((slug) => !desiredMap.has(slug)) &&
+    [...desiredMap.keys()].some((slug) => !prevMap.has(slug))
+
   const appliedSlugs = new Set()
 
   for (const [slug, perm] of desiredMap) {
     if (prevMap.get(slug) === perm) {
       appliedSlugs.add(slug)
       continue
+    }
+    if (replacing && !prevMap.has(slug)) {
+      const grant = await readOptionalTeamResource([
+        'api',
+        `orgs/${org}/teams/${slug}/repos/${org}/${name}`,
+        '-H',
+        'Accept: application/vnd.github.v3.repository+json'
+      ])
+      if (grant && (PERMISSIONS[grant.role_name] || grant.role_name) === perm) {
+        appliedSlugs.add(slug)
+        continue
+      }
     }
     print(dry, 'team', `${org}/${name}`, `${slug} -> ${perm}`)
     if (!dry) {
@@ -3165,6 +3150,7 @@ async function reconcileTeams(org, name, desired, prev, dry) {
         appliedSlugs.add(slug)
       } catch (err) {
         if (/Validation Failed|HTTP 422/i.test(err.message)) {
+          if (replacing) throw err // Keep existing grants if a replacement could not be assigned.
           print(
             dry,
             'warn-team',
@@ -3182,6 +3168,12 @@ async function reconcileTeams(org, name, desired, prev, dry) {
 
   for (const [slug] of prevMap) {
     if (desiredMap.has(slug)) continue
+    if (replacing) {
+      const current = await readOptionalTeamResource(['api', `orgs/${org}/teams/${slug}`])
+      if (!current || desiredMap.has(current.slug)) continue
+      if (current.slug !== slug)
+        throw new Error('Unexpected team slug when removing a grant: ' + slug)
+    }
     print(dry, 'remove-team', `${org}/${name}`, slug)
     if (!dry) {
       try {
@@ -3621,7 +3613,11 @@ async function reconcileEnvironment(org, repoName, env, dry) {
       .map((r) => r.reviewer.slug)
       .sort()
 
-    const currentPreventSelfReview = current.prevent_self_review === true
+    const reviewerRule = current.protection_rules?.find(
+      (rule) => rule.type === 'required_reviewers'
+    )
+    const currentPreventSelfReview =
+      (reviewerRule?.prevent_self_review ?? current.prevent_self_review) === true
     const currentPolicy = current.deployment_branch_policy
       ? {
           protected_branches: current.deployment_branch_policy.protected_branches === true,
