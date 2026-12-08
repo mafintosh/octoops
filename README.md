@@ -847,12 +847,11 @@ Org teams are reconciled before repos. Parent teams should come before children 
 ```json
 {
   "org": "my-org",
-  "teamRenames": [{ "id": 123, "from": "backend", "to": "platform" }],
-  "teams": [{ "name": "platform", "privacy": "closed" }]
+  "teams": [{ "name": "platform", "renamedFrom": "backend", "id": 123, "privacy": "closed" }]
 }
 ```
 
-Use the new name in the team roster and wherever that team is referenced. Keep the existing members and roles in the roster. The config declaring the destination team performs the rename. When team ownership and repository access live in separate files, share the same `teamRenames` via `extends` and apply the team config first. Each apply updates only its own state file. A dry run previews the rename without writing state. After all affected state files record the new slug, remove the migration declaration. Update external references such as CODEOWNERS separately.
+Use the new name in the team roster and wherever that team is referenced. Keep the existing members and roles in the roster. The config declaring the destination team performs the rename. When team ownership and repository access live in separate files, set `"teamRenamesFrom": "./members.json"` in the repository config and apply the team config first. This reads only rename declarations from the existing roster. Each apply updates only its own state file. A dry run previews the rename without writing state. After all affected state files record the new slug, remove `renamedFrom`, its ID and the roster reference. Update external references such as CODEOWNERS separately.
 
 ### Add individual collaborators to a repo
 

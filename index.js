@@ -514,7 +514,7 @@ function seed(config, opts = {}) {
 
   if (config.teams) {
     const teamState = {}
-    for (const team of config.teams) teamState[slugify(team.name)] = team
+    for (const team of config.teams) teamState[slugify(team.name)] = teamSettings(team)
     state.teams = teamState
   }
 
@@ -744,7 +744,7 @@ async function apply(config, opts = {}) {
     invalidated: new Set(),
     installations: new Map()
   }
-  validateConfig(config)
+  const renames = validateConfig(config, warnStderr, opts.configPath)
   const state = loadState(opts.statePath)
 
   if (opts.audit) {
@@ -761,9 +761,9 @@ async function apply(config, opts = {}) {
 
   try {
     let renamedTeams
-    if (config.teamRenames?.length) {
+    if (renames.length) {
       const before = JSON.stringify(state)
-      renamedTeams = await applyTeamRenames(config, state, dry, gh, print, slugify)
+      renamedTeams = await applyTeamRenames(config, renames, state, dry, gh, print, slugify)
       if (!dry && opts.statePath && before !== JSON.stringify(state))
         saveState(opts.statePath, state)
     }
@@ -857,10 +857,11 @@ async function apply(config, opts = {}) {
 
       for (const team of config.teams || []) {
         const key = slugify(team.name)
-        if (changed(team, teamState[key])) {
+        const settings = teamSettings(team)
+        if (changed(settings, teamState[key])) {
           await reconcileOrgTeam(config.org, team, teamState[key], dry, renamedTeams?.get(key))
           if (!dry) {
-            teamState[key] = team
+            teamState[key] = settings
             teamsChanged = true
           }
         }
@@ -1212,7 +1213,7 @@ const ROOT_KEYS = new Set([
   'pruneOfflineRunners',
   'apps',
   'orgSecrets',
-  'teamRenames'
+  'teamRenamesFrom'
 ])
 
 const SECRET_VISIBILITY = new Set(['all', 'private', 'selected'])
@@ -1271,10 +1272,36 @@ function warnStderr(msg) {
 
 const MERGING_KEYS = new Set(['squashOnly', 'deleteBranchOnMerge', 'squashMessage'])
 
-function validateConfig(config, warn = warnStderr) {
-  if (config.teamRenames !== undefined) {
-    validateTeamRenames(config.teamRenames)
-    const retired = new Set(config.teamRenames.map((rename) => rename.from))
+function validateConfig(config, warn = warnStderr, configPath) {
+  const teamEntries = (config.teams || []).filter((team) => team.renamedFrom !== undefined)
+  if (config.teamRenamesFrom !== undefined) {
+    if (typeof config.teamRenamesFrom !== 'string' || !config.teamRenamesFrom.length) {
+      throw new Error('teamRenamesFrom must name a team config file')
+    }
+    if (!path.isAbsolute(config.teamRenamesFrom) && !configPath) {
+      throw new Error('A relative teamRenamesFrom needs a configPath')
+    }
+    const source = path.resolve(configPath ? path.dirname(configPath) : '.', config.teamRenamesFrom)
+    const roster = loadConfig(source)
+    if (!config.org || roster.org !== config.org || !Array.isArray(roster.teams)) {
+      throw new Error('teamRenamesFrom must reference a team roster for ' + config.org)
+    }
+    const owned = new Set((config.teams || []).map((team) => slugify(team.name)))
+    for (const team of roster.teams) {
+      if (team.renamedFrom === undefined) continue
+      if (owned.has(slugify(team.name)))
+        throw new Error('Team is also owned by ' + source + ': ' + team.name)
+      teamEntries.push(team)
+    }
+  }
+  const renames = teamEntries.map((team) => ({
+    id: team.id,
+    from: team.renamedFrom,
+    to: slugify(team.name)
+  }))
+  if (renames.length) {
+    validateTeamRenames(renames)
+    const retired = new Set(renames.map((rename) => rename.from))
     function requireCurrent(entry, field) {
       if (entry[field] && retired.has(slugify(entry[field]))) {
         throw new Error('Replace the old team name in config: ' + entry[field])
@@ -1399,6 +1426,7 @@ function validateConfig(config, warn = warnStderr) {
     }
     validateMerging(entry && entry.merging, 'defaults "' + name + '"', warn)
   }
+  return renames
 }
 
 // "$ref"s are already resolved here. A legacy bare preset name ("merging": "name")
@@ -1420,7 +1448,7 @@ function lint(configPath) {
   for (const file of expandIncludes(configPath)) {
     try {
       const config = loadConfig(file)
-      validateConfig(config, (message) => problems.push({ file, level: 'warning', message }))
+      validateConfig(config, (message) => problems.push({ file, level: 'warning', message }), file)
       // unknown defaults and old-style preset names only surface on resolve
       for (const raw of config.repos || []) {
         if (raw.deleted !== true)
@@ -1573,7 +1601,7 @@ function expandIncludesInner(configPath, seen) {
     'org',
     'repos',
     'teams',
-    'teamRenames',
+    'teamRenamesFrom',
     'admins',
     'members',
     'security',
@@ -1611,6 +1639,9 @@ function loadConfigInner(configPath, seen) {
   const path2 = new Set(seen)
   path2.add(configPath)
   const config = JSON.parse(fs.readFileSync(configPath, 'utf-8'))
+  if (typeof config.teamRenamesFrom === 'string' && config.teamRenamesFrom) {
+    config.teamRenamesFrom = path.resolve(path.dirname(configPath), config.teamRenamesFrom)
+  }
   if (!config.extends) return config
   const refs = Array.isArray(config.extends) ? config.extends : [config.extends]
   const dir = path.dirname(configPath)
@@ -3338,6 +3369,12 @@ async function reconcileOrgMembers(org, desired, prev, role, allDesired, dry) {
       }
     }
   }
+}
+
+function teamSettings(team) {
+  if (team.renamedFrom === undefined) return team
+  const { id, renamedFrom, ...settings } = team
+  return settings
 }
 
 async function reconcileOrgTeam(org, team, prevTeam, dry, renamed) {
