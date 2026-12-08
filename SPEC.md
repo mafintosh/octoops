@@ -70,8 +70,9 @@ reconciles actual state with desired state using `gh api` calls.
 7. Apply branch protection rules
 8. Set up environments with team reviewers
 9. Apply rulesets (create or update by name)
-10. Set up npm trusted publishing (OIDC) if `npm` config present
-11. Set up crates.io trusted publishing (OIDC) if `crates` config present, publishing a placeholder 0.0.0 first for a crate that doesn't exist
+10. Apply the repo's Actions policies (create or update by name)
+11. Set up npm trusted publishing (OIDC) if `npm` config present
+12. Set up crates.io trusted publishing (OIDC) if `crates` config present, publishing a placeholder 0.0.0 first for a crate that doesn't exist
 
 ## Behavior
 
