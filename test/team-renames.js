@@ -42,7 +42,11 @@ function renameFixture(t) {
           }
         })
       )
-    else if (args[1] === 'orgs/demo/teams/' + slug) console.log(JSON.stringify(team))
+    else if (args[1] === 'orgs/demo/teams/after/memberships/alice') {
+      assert.equal(slug, 'after')
+      assert.deepEqual(args.slice(2), ['--method', 'DELETE'])
+      fs.unlinkSync(file + '.alice')
+    } else if (args[1] === 'orgs/demo/teams/' + slug) console.log(JSON.stringify(team))
     else if (['orgs/demo/teams/after', 'orgs/demo/teams/before'].includes(args[1])) {
       console.error('HTTP 404 Not Found')
       process.exit(1)
@@ -140,6 +144,42 @@ test('resync preserves a completed rename before the next apply', async (t) => {
   assert.deepEqual(JSON.parse(fs.readFileSync(statePath)).teams, { after: config.teams[0] })
   fs.unlinkSync(path.join(dir, 'gh'))
   await apply(config, { statePath })
+})
+
+test('resync before rename keeps the managed roster for the next apply', async (t) => {
+  const { statePath, remote } = renameFixture(t)
+  const source = { name: 'before', members: [{ username: 'alice', role: 'maintainer' }] }
+  const team = { name: 'after', renamedFrom: 'before', members: [] }
+  const config = { org: 'demo', teams: [team] }
+  for (const teams of [{ before: source }, [source]]) {
+    fs.writeFileSync(statePath, JSON.stringify({ teams }))
+    fs.writeFileSync(remote, 'before')
+    fs.writeFileSync(remote + '.alice', '')
+    await resync(config, { statePath })
+    assert.deepEqual(JSON.parse(fs.readFileSync(statePath)).teams, { before: source })
+    await apply(config, { statePath })
+    assert.equal(fs.existsSync(remote + '.alice'), false)
+    assert.deepEqual(JSON.parse(fs.readFileSync(statePath)).teams, { after: team })
+  }
+})
+
+test('an incompatible pending rename stops apply before any team reconciliation', async (t) => {
+  const { statePath, remote } = fixture(t, (args, file) =>
+    fs.appendFileSync(file, JSON.stringify(args))
+  )
+  const before = JSON.stringify({
+    teams: { before: { name: 'before', pendingRename: { to: 'after', id: 123 } } }
+  })
+  fs.writeFileSync(statePath, before)
+  for (const teams of [
+    [{ name: 'before' }],
+    [{ name: 'other' }, { name: 'elsewhere', renamedFrom: 'before' }],
+    []
+  ]) {
+    await assert.rejects(apply({ org: 'demo', teams }, { statePath }), /pending team rename/)
+    assert.equal(fs.existsSync(remote), false)
+    assert.equal(fs.readFileSync(statePath, 'utf8'), before)
+  }
 })
 
 test('reject an ambiguous destination slug before writing state or calling GitHub', async (t) => {

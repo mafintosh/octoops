@@ -688,12 +688,19 @@ async function resync(config, opts = {}) {
     fresh.members = fresh.members.filter((u) => config.members.includes(u))
   else if (!config.members) delete fresh.members
 
-  if (config.teams && fresh.teams) {
+  if (config.teams) {
+    const previousTeams = new Map(Object.values(old.teams || {}).map((t) => [slugify(t.name), t]))
     const keep = new Set(config.teams.map((t) => t.name))
-    fresh.teams = fresh.teams.filter((t) => keep.has(t.name))
+    fresh.teams = (fresh.teams || []).filter((t) => keep.has(t.name))
     for (const team of fresh.teams) {
-      const previous = old.teams?.[slugify(team.name)]
+      const previous = previousTeams.get(slugify(team.name))
       if (previous?.renamedFrom) team.renamedFrom = previous.renamedFrom
+    }
+    // Until apply moves the team, membership removals still need the source roster.
+    for (const { name, renamedFrom } of config.teams) {
+      const source = previousTeams.get(renamedFrom)
+      if (source && previousTeams.get(slugify(name))?.renamedFrom !== renamedFrom)
+        fresh.teams.push(source)
     }
   }
 
@@ -857,7 +864,7 @@ async function apply(config, opts = {}) {
       }
       const teamState = (state.teams ||= {})
       const desiredSlugs = new Set((config.teams || []).map((t) => slugify(t.name)))
-      const sources = new Set()
+      const sources = new Map()
       for (const team of config.teams || []) {
         const from = team.renamedFrom
         if (from === undefined || teamState[slugify(team.name)]?.renamedFrom === from) continue
@@ -869,10 +876,16 @@ async function apply(config, opts = {}) {
         ) {
           throw new Error('Invalid or overlapping team rename: ' + from)
         }
-        sources.add(from)
+        sources.set(from, slugify(team.name))
       }
       if (sources.size && desiredSlugs.size !== config.teams.length)
         throw new Error('Duplicate team name in rename config')
+      for (const [from, team] of Object.entries(teamState)) {
+        if (team.pendingRename && sources.get(from) !== team.pendingRename.to)
+          throw new Error(
+            'Finish the pending team rename from ' + from + ' to ' + team.pendingRename.to
+          )
+      }
       let teamsChanged = false
 
       for (const team of config.teams || []) {
@@ -892,8 +905,6 @@ async function apply(config, opts = {}) {
 
       for (const slug of Object.keys(teamState)) {
         if (desiredSlugs.has(slug)) continue
-        if (teamState[slug].pendingRename)
-          throw new Error('Finish the pending rename before removing team ' + slug)
         print(dry, 'remove-team', config.org, slug)
         if (!dry) {
           try {
@@ -3373,8 +3384,7 @@ async function renameOrgTeam(org, team, state, dry, statePath) {
   const pending = previous.pendingRename
   const source = await getOrgTeam(org, from)
   const target = await getOrgTeam(org, to)
-  if (state.teams[to] || (pending && pending.to !== to))
-    throw new Error('Conflicting team rename state: ' + to)
+  if (state.teams[to]) throw new Error('Conflicting team rename state: ' + to)
   let existing = target
   if (target) {
     if (!pending || pending.id !== target.id || target.slug !== to)
