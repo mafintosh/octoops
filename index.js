@@ -404,6 +404,11 @@ async function importRepo(org, name) {
     }
   } catch {}
 
+  try {
+    const policies = await listActionsPolicies(org, name)
+    if (policies.length) entry.actionsPolicies = policies.map(actionsPolicyToConfig)
+  } catch {}
+
   return entry
 }
 
@@ -519,6 +524,7 @@ function seed(config, opts = {}) {
     if (repo.branchProtection) entry.branchProtection = repo.branchProtection
     if (repo.environments) entry.environments = repo.environments
     if (repo.rulesets) entry.rulesets = repo.rulesets
+    if (repo.actionsPolicies) entry.actionsPolicies = repo.actionsPolicies
     if (repo.npm) entry.npm = repo.npm
     if (repo.pypi) entry.pypi = repo.pypi
     if (repo.crates) entry.crates = repo.crates
@@ -1091,7 +1097,7 @@ const REPO_KEYS = new Set([
   'defaultBranch', 'wiki', 'projects', 'issues', 'discussions', 'archived', 'deleted', 'init', 'template',
   'merging', 'topics',
   'teams', 'collaborators', 'deployKeys', 'apps',
-  'branchProtection', 'environments', 'rulesets',
+  'branchProtection', 'environments', 'rulesets', 'actionsPolicies',
   'npm', 'pypi', 'crates', 'nuget', 'pubDev', 'secrets', 'security',
   'actionsAccess', 'forkPrContributorApproval', 'githubPackages', 'pages',
   'defaults', 'presets', 'renamedFrom'
@@ -1147,6 +1153,7 @@ function validateConfig(config, warn = warnStderr) {
     if (raw.deleted !== true) {
       // apps can arrive through a defaults pack, so check the merged entry
       const where = 'repo "' + (raw.name || '?') + '"'
+      validateActionsPolicies(resolveDefaults(raw, config.defaults).actionsPolicies, where)
       for (const slug of normalizeRepoApps(resolveDefaults(raw, config.defaults).apps, where)) {
         if (rootApps.has(slug)) throw new Error('app "' + slug + '" is declared both in the root "apps" list and on ' + where + ', pick one place or they undo each other')
       }
@@ -1416,6 +1423,7 @@ function repoChanged(repo, prev, opts) {
   if (changed(repo.branchProtection, prev.branchProtection)) return true
   if (changed(repo.environments, prev.environments)) return true
   if ((repo.rulesets || prev.rulesets) && changed(repo.rulesets, prev.rulesets)) return true
+  if ((repo.actionsPolicies || prev.actionsPolicies) && changed(repo.actionsPolicies, prev.actionsPolicies)) return true
   if ((repo.npm || prev.npm) && changed(repo.npm, prev.npm)) return true
   if ((repo.pypi || prev.pypi) && changed(repo.pypi, prev.pypi)) return true
   if ((repo.crates || prev.crates) && changed(repo.crates, prev.crates)) return true
@@ -1586,6 +1594,12 @@ async function reconcile(org, repo, prev, dry, done, opts) {
     done.rulesets = await reconcileRulesets(org, repo.name, repo.rulesets || [], prev.rulesets, dry)
   } else {
     done.rulesets = repo.rulesets
+  }
+
+  if ((repo.actionsPolicies || prev.actionsPolicies) && changed(repo.actionsPolicies, prev.actionsPolicies)) {
+    done.actionsPolicies = await reconcileActionsPolicies(org, repo.name, repo.actionsPolicies || [], prev.actionsPolicies, dry)
+  } else {
+    done.actionsPolicies = repo.actionsPolicies
   }
 
   await reconcileNpmBlock(org, repo, prev, dry, done)
@@ -3194,6 +3208,212 @@ function rulesetMatches(current, desired) {
     return false
 
   return true
+}
+
+// the policies endpoints only exist from this api version on
+const ACTIONS_POLICY_API = ['-H', 'X-GitHub-Api-Version: 2026-03-10']
+const ACTIONS_POLICY_ENFORCEMENT = new Set(['active', 'evaluate', 'disabled'])
+const ACTIONS_POLICY_ACTORS = new Set(['User', 'Bot', 'Team', 'BusinessTeam', 'EnterpriseTeam', 'IntegrationInstallation', 'App', 'RepositoryRole'])
+const ACTIONS_POLICY_EVENTS = new Set([
+  'branch_protection_rule', 'check_run', 'check_suite', 'create', 'delete', 'deployment', 'deployment_status',
+  'discussion', 'discussion_comment', 'fork', 'gollum', 'image_version', 'issue_comment', 'issues', 'label',
+  'merge_group', 'milestone', 'page_build', 'project', 'project_card', 'project_column', 'public', 'pull_request',
+  'pull_request_review', 'pull_request_review_comment', 'pull_request_target', 'push', 'registry_package', 'release',
+  'repository_dispatch', 'schedule', 'status', 'watch', 'workflow_call', 'workflow_dispatch', 'workflow_run'
+])
+const ACTIONS_POLICY_KEYS = new Set(['name', 'enforcement', 'workflows', 'allowedActors', 'allowedEvents', 'requireLockfile'])
+
+function validateActionsPolicies(policies, where) {
+  if (policies === undefined) return
+  if (!Array.isArray(policies)) throw new Error('"actionsPolicies" on ' + where + ' must be a list')
+  const seen = new Set()
+  for (const p of policies) {
+    if (!p || typeof p !== 'object' || !p.name) throw new Error('every entry in "actionsPolicies" on ' + where + ' needs a "name"')
+    const at = 'actions policy "' + p.name + '" on ' + where
+    if (seen.has(p.name)) throw new Error(at + ' is declared twice')
+    seen.add(p.name)
+    for (const k of Object.keys(p)) {
+      if (!ACTIONS_POLICY_KEYS.has(k)) throw new Error(at + ': unknown property "' + k + '"')
+    }
+    if (p.enforcement !== undefined && !ACTIONS_POLICY_ENFORCEMENT.has(p.enforcement)) {
+      throw new Error(at + ': enforcement must be one of ' + [...ACTIONS_POLICY_ENFORCEMENT].join(', '))
+    }
+    if (p.workflows !== undefined) {
+      const w = actionsPolicyPatterns(p.workflows, at + ': "workflows"')
+      if (w.include.includes('~ALL') && w.include.length > 1) throw new Error(at + ': "~ALL" cannot be combined with other workflow patterns')
+      if (w.exclude.includes('~ALL')) throw new Error(at + ': "~ALL" is not valid in the workflows exclude list')
+    }
+    if (p.allowedActors !== undefined) {
+      if (!Array.isArray(p.allowedActors)) throw new Error(at + ': "allowedActors" must be a list')
+      for (const a of p.allowedActors) {
+        if (!a || typeof a !== 'object') throw new Error(at + ': an allowed actor is { team }, { username }, { app } or { id, type }')
+        if (a.team || a.username || a.app) continue
+        if (!Number.isInteger(a.id) || !ACTIONS_POLICY_ACTORS.has(a.type)) {
+          throw new Error(at + ': an allowed actor is { team }, { username }, { app } or { id, type } with type one of ' + [...ACTIONS_POLICY_ACTORS].join(', '))
+        }
+      }
+    }
+    if (p.allowedEvents !== undefined) {
+      if (!Array.isArray(p.allowedEvents)) throw new Error(at + ': "allowedEvents" must be a list')
+      for (const e of p.allowedEvents) {
+        if (!ACTIONS_POLICY_EVENTS.has(e)) throw new Error(at + ': unknown event "' + e + '" in "allowedEvents"')
+      }
+    }
+  }
+}
+
+// a bare list is the include list
+function actionsPolicyPatterns(val, where) {
+  const out = Array.isArray(val) ? { include: val } : val
+  if (!out || typeof out !== 'object') throw new Error(where + ' must be a list of patterns or { include, exclude }')
+  const include = out.include || []
+  const exclude = out.exclude || []
+  if (!Array.isArray(include) || !Array.isArray(exclude)) throw new Error(where + ' include and exclude must be lists')
+  return { ...out, include, exclude }
+}
+
+// the repo's own policies, without the ones its org or enterprise hands down
+async function listActionsPolicies(org, repoName) {
+  const pages = JSON.parse(
+    await gh(['api', `repos/${org}/${repoName}/actions/policies?has_parents=false&per_page=100`, '--paginate', '--slurp', ...ACTIONS_POLICY_API])
+  )
+  return pages.flatMap((p) => p.policies || []).filter((p) => !p.source_type || p.source_type === 'Repository')
+}
+
+async function reconcileActionsPolicies(org, repoName, desired, prev, dry) {
+  const base = `repos/${org}/${repoName}`
+  const target = `${org}/${repoName}`
+  let current = []
+  try {
+    current = await listActionsPolicies(org, repoName)
+  } catch (err) {
+    // a dry run can get here for a repo that is yet to be created
+    if (!dry) throw err
+  }
+  const byName = new Map(current.map((p) => [p.name, p]))
+  const desiredNames = new Set(desired.map((p) => p.name))
+
+  for (const removed of prev || []) {
+    if (desiredNames.has(removed.name)) continue
+    const existing = byName.get(removed.name)
+    if (!existing) continue
+    print(dry, 'remove-actions-policy', target, removed.name)
+    if (!dry) {
+      try {
+        await gh(['api', `${base}/actions/policies/${existing.id}`, '--method', 'DELETE', ...ACTIONS_POLICY_API])
+      } catch (err) {
+        if (!/Not Found/.test(err.message)) throw err
+      }
+    }
+  }
+
+  for (const policy of desired) {
+    const existing = byName.get(policy.name)
+    const body = await buildActionsPolicyBody(org, policy, existing)
+    if (existing) {
+      if (actionsPolicyMatches(existing, body)) continue
+      print(dry, 'update-actions-policy', target, policy.name)
+      if (!dry) {
+        await gh(['api', `${base}/actions/policies/${existing.id}`, '--method', 'PUT', '--input', '-', ...ACTIONS_POLICY_API], { body })
+      }
+    } else {
+      print(dry, 'create-actions-policy', target, policy.name)
+      if (!dry) await gh(['api', `${base}/actions/policies`, '--method', 'POST', '--input', '-', ...ACTIONS_POLICY_API], { body })
+    }
+  }
+
+  return desired
+}
+
+async function buildActionsPolicyBody(org, policy, existing) {
+  const conditions = {}
+
+  if (policy.workflows) {
+    const w = actionsPolicyPatterns(policy.workflows, 'workflows')
+    conditions.workflow_path = { include: w.include, exclude: w.exclude }
+  } else if (existing && actionsPolicyWorkflows(existing.conditions)) {
+    // an update without workflow_path keeps the old targeting, so reset it
+    conditions.workflow_path = { include: ['~ALL'], exclude: [] }
+  }
+
+  const rules = []
+
+  if (policy.allowedActors) {
+    const allowed = []
+    for (const a of policy.allowedActors) {
+      if (a.team) {
+        const team = JSON.parse(await gh(['api', `orgs/${org}/teams/${slugify(a.team)}`]))
+        allowed.push({ id: team.id, type: 'Team' })
+      } else if (a.username) {
+        const user = JSON.parse(await gh(['api', `users/${a.username}`]))
+        allowed.push({ id: user.id, type: user.type === 'Bot' ? 'Bot' : 'User' })
+      } else if (a.app) {
+        const app = JSON.parse(await gh(['api', `apps/${a.app}`]))
+        allowed.push({ id: app.id, type: 'App' })
+      } else {
+        allowed.push({ id: a.id, type: a.type })
+      }
+    }
+    rules.push({ type: 'restrict_actions_actors', parameters: { allowed_actors: allowed } })
+  }
+
+  if (policy.allowedEvents) {
+    rules.push({ type: 'restrict_action_events', parameters: { allowed_events: policy.allowedEvents } })
+  }
+
+  if (policy.requireLockfile) rules.push({ type: 'require_lockfile' })
+
+  const body = { name: policy.name, enforcement: policy.enforcement || 'active' }
+  if (Object.keys(conditions).length) body.conditions = conditions
+  body.rules = rules
+  return body
+}
+
+// the workflow targeting of a policy, null when it covers every workflow
+function actionsPolicyWorkflows(conditions) {
+  const w = conditions && conditions.workflow_path
+  if (!w) return null
+  const include = (w.include || []).slice().sort()
+  const exclude = (w.exclude || []).slice().sort()
+  if (!exclude.length && (!include.length || (include.length === 1 && include[0] === '~ALL'))) return null
+  return { include: include.length ? include : ['~ALL'], exclude }
+}
+
+function actionsPolicyMatches(current, desired) {
+  if (current.name !== desired.name) return false
+  if (current.enforcement !== desired.enforcement) return false
+  if (changed(actionsPolicyWorkflows(current.conditions), actionsPolicyWorkflows(desired.conditions))) return false
+
+  const norm = (rules) =>
+    (rules || [])
+      .map((r) => {
+        const p = r.parameters || {}
+        if (r.type === 'restrict_actions_actors') return r.type + ' ' + (p.allowed_actors || []).map((a) => a.type + ':' + a.id).sort().join(',')
+        if (r.type === 'restrict_action_events') return r.type + ' ' + (p.allowed_events || []).slice().sort().join(',')
+        return r.type
+      })
+      .sort()
+  return !changed(norm(current.rules), norm(desired.rules))
+}
+
+function actionsPolicyToConfig(p) {
+  const out = { name: p.name }
+  if (p.enforcement && p.enforcement !== 'active') out.enforcement = p.enforcement
+  const c = p.conditions || {}
+
+  if (actionsPolicyWorkflows(c)) {
+    const w = c.workflow_path
+    out.workflows = (w.exclude || []).length ? { include: w.include || [], exclude: w.exclude } : w.include
+  }
+
+  for (const r of p.rules || []) {
+    const params = r.parameters || {}
+    if (r.type === 'restrict_actions_actors') out.allowedActors = (params.allowed_actors || []).map((a) => ({ id: a.id, type: a.type }))
+    if (r.type === 'restrict_action_events') out.allowedEvents = params.allowed_events || []
+    if (r.type === 'require_lockfile') out.requireLockfile = true
+  }
+
+  return out
 }
 
 async function getRulesets(org, name) {

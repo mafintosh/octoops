@@ -226,7 +226,7 @@ Top-level repo fields for basic settings:
 
 Omitting a field leaves the current GitHub value untouched. Setting it makes octoops reconcile it.
 
-That holds for plain settings. Anything an apply created and recorded in state (teams, collaborators, topics, branch protection, rulesets, environments, secrets, npm trusted publishers, app repo access, org teams, org members, org secrets, runner groups, hosted runners) follows one rule: in state but no longer in the config means it is removed on the next apply. Removing a whole key is the same as emptying it. State is the only thing that drives this, so anything made by hand that no apply ever recorded is left alone; `resync` brings such things into state. The exceptions are a repo entry itself (needs `deleted: true`, see below) and values that cannot be unset, such as npm maintainers and deprecation.
+That holds for plain settings. Anything an apply created and recorded in state (teams, collaborators, topics, branch protection, rulesets, Actions policies, environments, secrets, npm trusted publishers, app repo access, org teams, org members, org secrets, runner groups, hosted runners) follows one rule: in state but no longer in the config means it is removed on the next apply. Removing a whole key is the same as emptying it. State is the only thing that drives this, so anything made by hand that no apply ever recorded is left alone; `resync` brings such things into state. The exceptions are a repo entry itself (needs `deleted: true`, see below) and values that cannot be unset, such as npm maintainers and deprecation.
 
 ### Sharing config across files
 
@@ -533,6 +533,43 @@ Other:
 Groups and hosted runners in state but not in config are deleted. Default runner groups (`Default`) are never deleted even if they're not in config.
 
 `import` reads runner groups and hosted runners from GitHub, leaving out the default group and groups inherited from the enterprise. `resync` reads the ones the config names and records them as they are on GitHub, so a group or runner removed by hand is created again on the next apply and one that drifted (the repos of a `selected` group, say) is set back. Fields the config leaves out are not recorded. `seed` records them straight from the config.
+
+### Actions policies
+
+Manage a repo's [Actions policies](https://docs.github.com/en/rest/actions/policies), which restrict who and what can trigger its workflows.
+
+```json
+{
+  "org": "my-org",
+  "repos": [
+    {
+      "name": "web",
+      "actionsPolicies": [
+        {
+          "name": "release-workflows",
+          "workflows": [".github/workflows/release.yml"],
+          "allowedActors": [{ "team": "devops" }, { "app": "my-release-bot" }],
+          "allowedEvents": ["push", "workflow_dispatch"]
+        },
+        { "name": "lockfiles", "enforcement": "evaluate", "requireLockfile": true }
+      ]
+    }
+  ]
+}
+```
+
+Policy fields:
+
+- `name` — required, policies are matched by name
+- `enforcement` — `"active"` (default), `"evaluate"` (GitHub Enterprise only), or `"disabled"`
+- `workflows` — workflow path patterns the policy covers, a list or `{ include, exclude }`. Leave it out to cover every workflow
+- `allowedActors: [...]` — only these may trigger the workflows. Entries: `{ team }`, `{ username }`, `{ app }` (GitHub App slug), or `{ id, type }` with type one of `User`, `Bot`, `Team`, `BusinessTeam`, `EnterpriseTeam`, `IntegrationInstallation`, `App`, `RepositoryRole`
+- `allowedEvents: ["push", ...]` — only these events may trigger the workflows
+- `requireLockfile: true` — require an Actions lockfile
+
+A policy in state but no longer in the config is deleted. Policies made by hand that no apply recorded are left alone, as are the ones the repo inherits from its org or enterprise. Org-level policies are not managed.
+
+`import` and `resync` read each repo's own policies, writing actors as `{ id, type }`.
 
 ### Environments
 
