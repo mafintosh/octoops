@@ -2,6 +2,7 @@ const { spawn } = require('child_process')
 const fs = require('fs')
 const path = require('path')
 const os = require('os')
+const { validateTeamRenames, applyTeamRenames, teamReferences } = require('./lib/team-renames')
 
 const PERMISSIONS = {
   read: 'pull',
@@ -759,6 +760,13 @@ async function apply(config, opts = {}) {
   const presets = config.presets || {}
 
   try {
+    let renamedTeams
+    if (config.teamRenames?.length) {
+      const before = JSON.stringify(state)
+      renamedTeams = await applyTeamRenames(config, state, dry, gh, print, slugify)
+      if (!dry && opts.statePath && before !== JSON.stringify(state))
+        saveState(opts.statePath, state)
+    }
     const adminsChanged = (config.admins || state.admins) && changed(config.admins, state.admins)
     const membersChanged =
       (config.members || state.members) && changed(config.members, state.members)
@@ -850,7 +858,7 @@ async function apply(config, opts = {}) {
       for (const team of config.teams || []) {
         const key = slugify(team.name)
         if (changed(team, teamState[key])) {
-          await reconcileOrgTeam(config.org, team, teamState[key], dry)
+          await reconcileOrgTeam(config.org, team, teamState[key], dry, renamedTeams?.get(key))
           if (!dry) {
             teamState[key] = team
             teamsChanged = true
@@ -1203,7 +1211,8 @@ const ROOT_KEYS = new Set([
   'hostedRunners',
   'pruneOfflineRunners',
   'apps',
-  'orgSecrets'
+  'orgSecrets',
+  'teamRenames'
 ])
 
 const SECRET_VISIBILITY = new Set(['all', 'private', 'selected'])
@@ -1263,6 +1272,25 @@ function warnStderr(msg) {
 const MERGING_KEYS = new Set(['squashOnly', 'deleteBranchOnMerge', 'squashMessage'])
 
 function validateConfig(config, warn = warnStderr) {
+  if (config.teamRenames !== undefined) {
+    validateTeamRenames(config.teamRenames)
+    const retired = new Set(config.teamRenames.map((rename) => rename.from))
+    function requireCurrent(entry, field) {
+      if (entry[field] && retired.has(slugify(entry[field]))) {
+        throw new Error('Replace the old team name in config: ' + entry[field])
+      }
+    }
+    for (const team of config.teams || []) {
+      requireCurrent(team, 'name')
+      requireCurrent(team, 'parent')
+    }
+    for (const repo of config.repos || []) {
+      teamReferences(
+        resolve(resolveDefaults(repo, config.defaults), config.presets || {}),
+        requireCurrent
+      )
+    }
+  }
   if ((config.admins || config.members) && config.teams) {
     const allowed = new Set([
       ...(config.admins || []).map((u) => u.toLowerCase()),
@@ -1545,6 +1573,7 @@ function expandIncludesInner(configPath, seen) {
     'org',
     'repos',
     'teams',
+    'teamRenames',
     'admins',
     'members',
     'security',
@@ -3311,9 +3340,14 @@ async function reconcileOrgMembers(org, desired, prev, role, allDesired, dry) {
   }
 }
 
-async function reconcileOrgTeam(org, team, prevTeam, dry) {
+async function reconcileOrgTeam(org, team, prevTeam, dry, renamed) {
   const slug = slugify(team.name)
-  const existing = await getOrgTeam(org, slug)
+  const existing = renamed
+    ? await getOrgTeamOrThrow(org, renamed.slug)
+    : await getOrgTeam(org, slug)
+  if (renamed && (existing.id !== renamed.id || existing.slug !== renamed.slug)) {
+    throw new Error('Unexpected team identity while reconciling ' + slug)
+  }
 
   if (!existing) {
     print(dry, 'create-team', org, team.name)

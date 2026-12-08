@@ -842,7 +842,17 @@ Removing someone from the org also removes them from all teams. If that person i
 }
 ```
 
-Org teams are reconciled before repos. Parent teams should come before children in the array. Members not in the list are removed. Teams in state but not in config are deleted. Renaming a team will create the new team and delete the old one.
+Org teams are reconciled before repos. Parent teams should come before children in the array. Members not in the list are removed. Teams in state but not in config are deleted. Changing just the name creates a new team and removes the old one. To rename the existing GitHub team, declare its numeric ID and its old and new slugs:
+
+```json
+{
+  "org": "my-org",
+  "teamRenames": [{ "id": 123, "from": "backend", "to": "platform" }],
+  "teams": [{ "name": "platform", "privacy": "closed" }]
+}
+```
+
+Use the new name in the team roster and wherever that team is referenced. Keep the existing members and roles in the roster. The config declaring the destination team performs the rename. When team ownership and repository access live in separate files, share the same `teamRenames` via `extends` and apply the team config first. Each apply updates only its own state file. A dry run previews the rename without writing state. After all affected state files record the new slug, remove the migration declaration. Update external references such as CODEOWNERS separately.
 
 ### Add individual collaborators to a repo
 
