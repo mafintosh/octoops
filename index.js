@@ -715,6 +715,7 @@ async function resync(config, opts = {}) {
   const kept = {}
   if (opts.statePath) {
     const old = loadState(opts.statePath)
+    if (old.teamRenameIds) kept.teamRenameIds = old.teamRenameIds
     for (const r of config.repos || []) {
       const key = config.org + '/' + r.name
       const was = old[key] || {}
@@ -744,8 +745,24 @@ async function apply(config, opts = {}) {
     invalidated: new Set(),
     installations: new Map()
   }
-  const renames = validateConfig(config, warnStderr, opts.configPath)
-  const state = loadState(opts.statePath)
+  const configPath = opts.configPath || opts.statePath?.replace(/\.state\.json$/, '.json')
+  const declaredRenames = validateConfig(config, warnStderr, configPath)
+  const state = declaredRenames.length ? readRenameState(opts.statePath) : loadState(opts.statePath)
+  const usedTeams = new Set()
+  if (declaredRenames.some((rename) => !rename.owned)) {
+    const collect = (entry, field) => {
+      if (entry[field]) usedTeams.add(slugify(entry[field]))
+    }
+    for (const raw of config.repos || []) {
+      teamReferences(resolve(resolveDefaults(raw, config.defaults), config.presets || {}), collect)
+      teamReferences(state[config.org + '/' + raw.name] || {}, collect)
+    }
+  }
+  const renames = declaredRenames.filter(({ owned, from, to }) => {
+    if (owned) return true
+    // Even a removed grant needs the current slug when reconciling old state.
+    return [from, to].some((slug) => usedTeams.has(slug))
+  })
 
   if (opts.audit) {
     const dir = path.join(process.cwd(), 'audits')
@@ -763,7 +780,24 @@ async function apply(config, opts = {}) {
     let renamedTeams
     if (renames.length) {
       const before = JSON.stringify(state)
-      renamedTeams = await applyTeamRenames(config, renames, state, dry, gh, print, slugify)
+      const rosterState = renames.some(({ owned }) => !owned)
+        ? readRenameState(path.join(path.dirname(configPath), 'members.state.json'))
+        : state
+      renamedTeams = await applyTeamRenames(
+        config,
+        renames,
+        state,
+        rosterState,
+        dry,
+        gh,
+        print,
+        slugify,
+        (ids) => {
+          if (!opts.statePath)
+            throw new Error('A statePath is required to record the identity before a team rename')
+          saveState(opts.statePath, { ...state, teamRenameIds: ids })
+        }
+      )
       if (!dry && opts.statePath && before !== JSON.stringify(state))
         saveState(opts.statePath, state)
     }
@@ -980,6 +1014,16 @@ async function apply(config, opts = {}) {
       auditStream.end()
       auditStream = null
     }
+  }
+}
+
+function readRenameState(file) {
+  if (!file) return {}
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'))
+  } catch (err) {
+    if (err.code === 'ENOENT') return {}
+    throw err
   }
 }
 
@@ -1212,8 +1256,7 @@ const ROOT_KEYS = new Set([
   'hostedRunners',
   'pruneOfflineRunners',
   'apps',
-  'orgSecrets',
-  'teamRenamesFrom'
+  'orgSecrets'
 ])
 
 const SECRET_VISIBILITY = new Set(['all', 'private', 'selected'])
@@ -1273,32 +1316,29 @@ function warnStderr(msg) {
 const MERGING_KEYS = new Set(['squashOnly', 'deleteBranchOnMerge', 'squashMessage'])
 
 function validateConfig(config, warn = warnStderr, configPath) {
-  const teamEntries = (config.teams || []).filter((team) => team.renamedFrom !== undefined)
-  if (config.teamRenamesFrom !== undefined) {
-    if (typeof config.teamRenamesFrom !== 'string' || !config.teamRenamesFrom.length) {
-      throw new Error('teamRenamesFrom must name a team config file')
-    }
-    if (!path.isAbsolute(config.teamRenamesFrom) && !configPath) {
-      throw new Error('A relative teamRenamesFrom needs a configPath')
-    }
-    const source = path.resolve(configPath ? path.dirname(configPath) : '.', config.teamRenamesFrom)
-    const roster = loadConfig(source)
-    if (!config.org || roster.org !== config.org || !Array.isArray(roster.teams)) {
-      throw new Error('teamRenamesFrom must reference a team roster for ' + config.org)
-    }
-    const owned = new Set((config.teams || []).map((team) => slugify(team.name)))
-    for (const team of roster.teams) {
-      if (team.renamedFrom === undefined) continue
-      if (owned.has(slugify(team.name)))
-        throw new Error('Team is also owned by ' + source + ': ' + team.name)
-      teamEntries.push(team)
+  const renames = []
+  function addTeam(team, owned) {
+    if (team.renamedFrom !== undefined)
+      renames.push({ from: team.renamedFrom, to: slugify(team.name), owned })
+  }
+  for (const team of config.teams || []) addTeam(team, true)
+  // The usual split layout gives repos.json its own state file. Read only
+  // rename declarations relevant to its team references from the sibling roster.
+  if (config.repos?.length && configPath && path.basename(configPath) === 'repos.json') {
+    const source = path.join(path.dirname(configPath), 'members.json')
+    if (fs.statSync(source, { throwIfNoEntry: false })) {
+      const roster = loadConfig(source)
+      if (roster.org === config.org && config.org) {
+        const owned = new Set((config.teams || []).map((team) => slugify(team.name)))
+        for (const team of roster.teams || []) {
+          if (team.renamedFrom === undefined) continue
+          const slug = slugify(team.name)
+          if (owned.has(slug)) throw new Error('Team is also owned by ' + source + ': ' + team.name)
+          addTeam(team, false)
+        }
+      }
     }
   }
-  const renames = teamEntries.map((team) => ({
-    id: team.id,
-    from: team.renamedFrom,
-    to: slugify(team.name)
-  }))
   if (renames.length) {
     validateTeamRenames(renames)
     const retired = new Set(renames.map((rename) => rename.from))
@@ -1601,7 +1641,6 @@ function expandIncludesInner(configPath, seen) {
     'org',
     'repos',
     'teams',
-    'teamRenamesFrom',
     'admins',
     'members',
     'security',
@@ -1639,9 +1678,6 @@ function loadConfigInner(configPath, seen) {
   const path2 = new Set(seen)
   path2.add(configPath)
   const config = JSON.parse(fs.readFileSync(configPath, 'utf-8'))
-  if (typeof config.teamRenamesFrom === 'string' && config.teamRenamesFrom) {
-    config.teamRenamesFrom = path.resolve(path.dirname(configPath), config.teamRenamesFrom)
-  }
   if (!config.extends) return config
   const refs = Array.isArray(config.extends) ? config.extends : [config.extends]
   const dir = path.dirname(configPath)
@@ -3373,7 +3409,7 @@ async function reconcileOrgMembers(org, desired, prev, role, allDesired, dry) {
 
 function teamSettings(team) {
   if (team.renamedFrom === undefined) return team
-  const { id, renamedFrom, ...settings } = team
+  const { renamedFrom, ...settings } = team
   return settings
 }
 

@@ -842,16 +842,16 @@ Removing someone from the org also removes them from all teams. If that person i
 }
 ```
 
-Org teams are reconciled before repos. Parent teams should come before children in the array. Members not in the list are removed. Teams in state but not in config are deleted. Changing just the name creates a new team and removes the old one. To rename the existing GitHub team, declare its numeric ID and its old and new slugs:
+Org teams are reconciled before repos. Parent teams should come before children in the array. Members not in the list are removed. Teams in state but not in config are deleted. Changing just the name creates a new team and removes the old one. To rename the existing GitHub team, set `renamedFrom` to its old slug:
 
 ```json
 {
   "org": "my-org",
-  "teams": [{ "name": "platform", "renamedFrom": "backend", "id": 123, "privacy": "closed" }]
+  "teams": [{ "name": "platform", "renamedFrom": "backend", "privacy": "closed" }]
 }
 ```
 
-Use the new name in the team roster and wherever that team is referenced. Keep the existing members and roles in the roster. The config declaring the destination team performs the rename. When team ownership and repository access live in separate files, set `"teamRenamesFrom": "./members.json"` in the repository config and apply the team config first. This reads only rename declarations from the existing roster. Each apply updates only its own state file. A dry run previews the rename without writing state. After all affected state files record the new slug, remove `renamedFrom`, its ID and the roster reference. Update external references such as CODEOWNERS separately.
+Use the new name in the team roster and wherever that team is referenced. Keep the existing members and roles in the roster. The config declaring the destination team performs the rename. For sibling `members.json` and `repos.json` files, apply the roster first. OctoOps records the original GitHub team ID in roster state before renaming. The repository apply reads relevant rename declarations and recorded IDs from that roster automatically. A dry run previews changes without writing state. Remove `renamedFrom` once all affected state files reflect the new slug. Update external references such as CODEOWNERS separately.
 
 ### Add individual collaborators to a repo
 

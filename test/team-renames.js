@@ -15,7 +15,7 @@ function fixture(t) {
   const statePath = path.join(dir, 'members.state.json')
   const ref = { id: 123, from: 'old-team', to: 'new-team' }
   const team = { name: ref.to, privacy: 'closed', members: [{ username: 'alice', role: 'member' }] }
-  const config = { org: 'example', teams: [{ ...team, renamedFrom: ref.from, id: ref.id }] }
+  const config = { org: 'example', teams: [{ ...team, renamedFrom: ref.from }] }
   const previous = { teams: { [ref.from]: { ...team, name: ref.from } } }
   const source = { databaseId: ref.id, slug: ref.from }
   const target = { databaseId: ref.id, slug: ref.to }
@@ -43,6 +43,8 @@ function fixture(t) {
     } else {
       assert.deepEqual(args, ['api','organizations/7/team/123','--method','PATCH','--input','-'])
       assert.deepEqual(JSON.parse(fs.readFileSync(0)), {name:'new-team'})
+      const state = JSON.parse(fs.readFileSync(${JSON.stringify(statePath)}))
+      assert.equal(state.teamRenameIds['example/old-team/new-team'], 123)
       assert.equal(data.source.databaseId, 123)
       assert.equal(data.target, null)
       fs.writeFileSync(file, JSON.stringify({source:null,target:{slug:'new-team',databaseId:123}}))
@@ -80,12 +82,12 @@ test('a dry run preserves state, a lost PATCH response is recovered by ID, and r
   assert.deepEqual(fs.readFileSync(f.statePath), before)
   f.write(f.remote, { source: f.source, target: null, loseReply: true })
   await assert.rejects(f.run())
-  assert.deepEqual(fs.readFileSync(f.statePath), before)
+  const interrupted = JSON.parse(fs.readFileSync(f.statePath))
+  assert.deepEqual(interrupted.teams, f.previous.teams)
+  assert.equal(interrupted.teamRenameIds['example/old-team/new-team'], 123)
   await f.run()
   await f.run()
-  assert.deepEqual(JSON.parse(fs.readFileSync(f.statePath)), {
-    teams: { 'new-team': f.team }
-  })
+  assert.deepEqual(JSON.parse(fs.readFileSync(f.statePath)).teams, { 'new-team': f.team })
   assert.equal(fs.readFileSync(f.calls, 'utf8'), 'PATCH\n')
 })
 
@@ -93,9 +95,7 @@ test('member apply accepts legacy state and migrates only after a verified PATCH
   const f = fixture(t)
   f.write(f.statePath, { teams: Object.values(f.previous.teams) })
   await f.run()
-  assert.deepEqual(JSON.parse(fs.readFileSync(f.statePath)), {
-    teams: { 'new-team': f.team }
-  })
+  assert.deepEqual(JSON.parse(fs.readFileSync(f.statePath)).teams, { 'new-team': f.team })
   assert.equal(fs.readFileSync(f.calls, 'utf8'), 'PATCH\n')
 })
 
@@ -103,14 +103,13 @@ test('ambiguous identity, overlapping declarations and contradictory state fail 
   const f = fixture(t)
   for (const observation of [
     { source: null, target: null },
-    { source: { ...f.source, databaseId: 12 }, target: null },
     { source: f.source, target: { ...f.target, databaseId: 12 } },
-    { source: null, target: { ...f.target, databaseId: 12 } }
+    { source: null, target: f.target }
   ]) {
     f.write(f.remote, observation)
     await assert.rejects(f.run(), /identity/)
   }
-  f.config.teams.push({ ...f.config.teams[0], id: 555 })
+  f.config.teams.push({ ...f.config.teams[0], name: 'other-team' })
   await assert.rejects(f.run(), /overlapping/)
   f.config.teams.pop()
   f.previous.teams['new-team'] = f.config.teams[0]
@@ -123,8 +122,8 @@ test('ambiguous identity, overlapping declarations and contradictory state fail 
 test('separate consumer state follows team grants and reviewers without touching the repository', async (t) => {
   const f = fixture(t)
   f.write(path.join(f.dir, 'members.json'), f.config)
+  const roster = { ...f.config }
   delete f.config.teams
-  f.config.teamRenamesFrom = './members.json'
   const prior = {
     exists: true,
     teams: [{ name: 'old-team', permission: 'write' }],
@@ -146,28 +145,50 @@ test('separate consumer state follows team grants and reviewers without touching
   const repoConfig = loadConfig(configPath)
   assert.equal(repoConfig.teams, undefined)
   assert.deepEqual(lint(configPath), [])
-  const run = () => apply(repoConfig, { statePath: f.statePath, configPath })
-  f.write(f.statePath, { 'example/project': prior })
+  const repoState = path.join(f.dir, 'repos.state.json')
+  const run = () => apply(repoConfig, { statePath: repoState, configPath })
+  f.write(repoState, { 'example/project': prior })
   await assert.rejects(run(), /before its consumers/)
-  f.write(f.remote, { source: null, target: f.target })
+  await apply(roster, { statePath: f.statePath, configPath: path.join(f.dir, 'members.json') })
   await run()
-  const result = JSON.parse(fs.readFileSync(f.statePath))['example/project']
+  const result = JSON.parse(fs.readFileSync(repoState))['example/project']
   assert.deepEqual(result.teams, f.config.repos[0].teams)
   assert.deepEqual(result.environments, f.config.repos[0].environments)
   assert.deepEqual(result.rulesets, f.config.repos[0].rulesets)
-  assert.equal(fs.readFileSync(f.calls, 'utf8'), '')
+  assert.equal(fs.readFileSync(f.calls, 'utf8'), 'PATCH\n')
 })
 
 test('a repository cannot import rename identities from another organization', async (t) => {
   const f = fixture(t)
   const roster = path.join(f.dir, 'members.json')
   f.write(roster, f.config)
-  await assert.rejects(
-    apply({ org: 'other', teamRenamesFrom: roster }, { statePath: f.statePath }),
-    /roster for other/
-  )
-  const invalid = { ...f.config.teams[0] }
-  delete invalid.id
-  await assert.rejects(apply({ org: 'example', teams: [invalid] }), /team rename ID/)
+  const foreign = {
+    org: 'other',
+    repos: [{ name: 'repo', teams: [{ name: 'old-team', permission: 'read' }] }]
+  }
+  const statePath = path.join(f.dir, 'foreign.state.json')
+  f.write(statePath, { 'other/repo': { exists: true, teams: foreign.repos[0].teams } })
+  await apply(foreign, { configPath: path.join(f.dir, 'repos.json'), statePath })
   assert.equal(fs.readFileSync(f.calls, 'utf8'), '')
+})
+
+test('a replacement at either slug cannot claim a recorded rename', async (t) => {
+  const f = fixture(t)
+  f.write(f.statePath, { ...f.previous, teamRenameIds: { 'example/old-team/new-team': 123 } })
+  for (const remote of [
+    { source: { ...f.source, databaseId: 456 }, target: null },
+    { source: null, target: { ...f.target, databaseId: 456 } }
+  ]) {
+    f.write(f.remote, remote)
+    await assert.rejects(f.run(), /identity/)
+  }
+  assert.equal(fs.readFileSync(f.calls, 'utf8'), '')
+})
+
+test('a corrupt roster state blocks rename before the GitHub write', async (t) => {
+  const f = fixture(t)
+  fs.writeFileSync(f.statePath, '{')
+  await assert.rejects(f.run(), SyntaxError)
+  assert.equal(fs.readFileSync(f.calls, 'utf8'), '')
+  assert.equal(fs.readFileSync(f.statePath, 'utf8'), '{')
 })
