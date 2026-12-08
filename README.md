@@ -842,7 +842,7 @@ Removing someone from the org also removes them from all teams. If that person i
 }
 ```
 
-Org teams are reconciled before repos. Parent teams should come before children in the array. Members not in the list are removed. Teams in state but not in config are deleted. To rename a team in place, set its new `name` and add `"renamedFrom": "old-slug"` to the same entry. Apply the team config before updating its references.
+Org teams are reconciled before repos. Parent teams should come before children in the array. Members not in the list are removed. Teams in state but not in config are deleted. To rename a team in place, set its new `name` and add `"renamedFrom": "old-slug"` to the same entry. For renames, use ASCII letters and digits in the new name, with single spaces or hyphens between words. Apply the team config before updating its references.
 
 ### Add individual collaborators to a repo
 

@@ -653,6 +653,12 @@ function migrateRenameState(state, org, from, to) {
 }
 
 async function resync(config, opts = {}) {
+  const old = loadState(
+    opts.statePath,
+    config.teams?.some((team) => team.renamedFrom !== undefined)
+  )
+  if (Object.values(old.teams || {}).some((team) => team.pendingRename))
+    throw new Error('Finish the pending team rename with apply before resync')
   const importOpts = {}
   const only = []
   if (config.admins || config.members) only.push('members')
@@ -685,6 +691,10 @@ async function resync(config, opts = {}) {
   if (config.teams && fresh.teams) {
     const keep = new Set(config.teams.map((t) => t.name))
     fresh.teams = fresh.teams.filter((t) => keep.has(t.name))
+    for (const team of fresh.teams) {
+      const previous = old.teams?.[slugify(team.name)]
+      if (previous?.renamedFrom) team.renamedFrom = previous.renamedFrom
+    }
   }
 
   if (config.orgSecrets && fresh.orgSecrets) {
@@ -713,7 +723,6 @@ async function resync(config, opts = {}) {
   // the npm publisher clock lives only in state, nothing on GitHub can rebuild it.
   const kept = {}
   if (opts.statePath) {
-    const old = loadState(opts.statePath)
     for (const r of config.repos || []) {
       const key = config.org + '/' + r.name
       const was = old[key] || {}
@@ -1289,6 +1298,13 @@ function warnStderr(msg) {
 const MERGING_KEYS = new Set(['squashOnly', 'deleteBranchOnMerge', 'squashMessage'])
 
 function validateConfig(config, warn = warnStderr) {
+  for (const team of config.teams || []) {
+    if (
+      team.renamedFrom !== undefined &&
+      (typeof team.name !== 'string' || !/^[a-z0-9]+(?:[ -][a-z0-9]+)*$/i.test(team.name))
+    )
+      throw new Error('Unsupported team rename destination: ' + team.name)
+  }
   if ((config.admins || config.members) && config.teams) {
     const allowed = new Set([
       ...(config.admins || []).map((u) => u.toLowerCase()),
@@ -3066,15 +3082,6 @@ async function reconcileTopics(org, name, topics, dry) {
     })
 }
 
-async function readOptionalTeamResource(args) {
-  try {
-    return JSON.parse(await gh(args))
-  } catch (err) {
-    if (/HTTP 404\b/.test(err.message)) return null
-    throw err
-  }
-}
-
 async function reconcileTeams(org, name, desired, prev, dry) {
   const prevMap = new Map(
     (prev || []).map((t) => [slugify(t.name), PERMISSIONS[t.permission] || t.permission])
@@ -3093,18 +3100,6 @@ async function reconcileTeams(org, name, desired, prev, dry) {
     if (prevMap.get(slug) === perm) {
       appliedSlugs.add(slug)
       continue
-    }
-    if (replacing && !prevMap.has(slug)) {
-      const grant = await readOptionalTeamResource([
-        'api',
-        `orgs/${org}/teams/${slug}/repos/${org}/${name}`,
-        '-H',
-        'Accept: application/vnd.github.v3.repository+json'
-      ])
-      if (grant && (PERMISSIONS[grant.role_name] || grant.role_name) === perm) {
-        appliedSlugs.add(slug)
-        continue
-      }
     }
     print(dry, 'team', `${org}/${name}`, `${slug} -> ${perm}`)
     if (!dry) {
@@ -3501,7 +3496,12 @@ async function getOrgTeamOrThrow(org, slug) {
 }
 
 async function getOrgTeam(org, slug) {
-  return readOptionalTeamResource(['api', `orgs/${org}/teams/${slug}`])
+  try {
+    return await getOrgTeamOrThrow(org, slug)
+  } catch (err) {
+    if (/HTTP 404\b/.test(err.message)) return null
+    throw err
+  }
 }
 
 async function getOrgTeamMembers(org, slug) {
