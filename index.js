@@ -2,7 +2,6 @@ const { spawn } = require('child_process')
 const fs = require('fs')
 const path = require('path')
 const os = require('os')
-const { validateTeamRenames, applyTeamRenames, teamReferences } = require('./lib/team-renames')
 
 const PERMISSIONS = {
   read: 'pull',
@@ -514,7 +513,7 @@ function seed(config, opts = {}) {
 
   if (config.teams) {
     const teamState = {}
-    for (const team of config.teams) teamState[slugify(team.name)] = teamSettings(team)
+    for (const team of config.teams) teamState[slugify(team.name)] = team
     state.teams = teamState
   }
 
@@ -715,7 +714,6 @@ async function resync(config, opts = {}) {
   const kept = {}
   if (opts.statePath) {
     const old = loadState(opts.statePath)
-    if (old.teamRenameIds) kept.teamRenameIds = old.teamRenameIds
     for (const r of config.repos || []) {
       const key = config.org + '/' + r.name
       const was = old[key] || {}
@@ -745,8 +743,11 @@ async function apply(config, opts = {}) {
     invalidated: new Set(),
     installations: new Map()
   }
-  const renames = validateConfig(config)
-  const state = renames.length ? readRenameState(opts.statePath) : loadState(opts.statePath)
+  validateConfig(config)
+  const state = loadState(
+    opts.statePath,
+    config.teams?.some((t) => t.renamedFrom !== undefined)
+  )
 
   if (opts.audit) {
     const dir = path.join(process.cwd(), 'audits')
@@ -761,26 +762,6 @@ async function apply(config, opts = {}) {
   const presets = config.presets || {}
 
   try {
-    let renamedTeams
-    if (renames.length) {
-      const before = JSON.stringify(state)
-      renamedTeams = await applyTeamRenames(
-        config,
-        renames,
-        state,
-        dry,
-        gh,
-        print,
-        slugify,
-        (ids) => {
-          if (!opts.statePath)
-            throw new Error('A statePath is required to record the identity before a team rename')
-          saveState(opts.statePath, { ...state, teamRenameIds: ids })
-        }
-      )
-      if (!dry && opts.statePath && before !== JSON.stringify(state))
-        saveState(opts.statePath, state)
-    }
     const adminsChanged = (config.admins || state.admins) && changed(config.admins, state.admins)
     const membersChanged =
       (config.members || state.members) && changed(config.members, state.members)
@@ -863,19 +844,38 @@ async function apply(config, opts = {}) {
         const migrated = {}
         for (const t of state.teams) migrated[slugify(t.name)] = t
         state.teams = migrated
-        if (opts.statePath) saveState(opts.statePath, state)
+        if (!dry && opts.statePath) saveState(opts.statePath, state)
       }
-      const teamState = state.teams || {}
+      const teamState = (state.teams ||= {})
       const desiredSlugs = new Set((config.teams || []).map((t) => slugify(t.name)))
+      const sources = new Set()
+      for (const team of config.teams || []) {
+        const from = team.renamedFrom
+        if (from === undefined || teamState[slugify(team.name)]?.renamedFrom === from) continue
+        if (
+          typeof from !== 'string' ||
+          !/^[a-z0-9][a-z0-9-]*$/.test(from) ||
+          sources.has(from) ||
+          desiredSlugs.has(from)
+        ) {
+          throw new Error('Invalid or overlapping team rename: ' + from)
+        }
+        sources.add(from)
+      }
+      if (sources.size && desiredSlugs.size !== config.teams.length)
+        throw new Error('Duplicate team name in rename config')
       let teamsChanged = false
 
       for (const team of config.teams || []) {
         const key = slugify(team.name)
-        const settings = teamSettings(team)
-        if (changed(settings, teamState[key])) {
-          await reconcileOrgTeam(config.org, team, teamState[key], dry, renamedTeams?.get(key))
+        let renamed
+        if (team.renamedFrom && teamState[key]?.renamedFrom !== team.renamedFrom) {
+          renamed = await renameOrgTeam(config.org, team, state, dry, opts.statePath)
+        }
+        if (changed(team, teamState[key])) {
+          await reconcileOrgTeam(config.org, team, teamState[key], dry, renamed)
           if (!dry) {
-            teamState[key] = settings
+            teamState[key] = team
             teamsChanged = true
           }
         }
@@ -883,6 +883,8 @@ async function apply(config, opts = {}) {
 
       for (const slug of Object.keys(teamState)) {
         if (desiredSlugs.has(slug)) continue
+        if (teamState[slug].pendingRename)
+          throw new Error('Finish the pending rename before removing team ' + slug)
         print(dry, 'remove-team', config.org, slug)
         if (!dry) {
           try {
@@ -997,21 +999,12 @@ async function apply(config, opts = {}) {
   }
 }
 
-function readRenameState(file) {
-  if (!file) return {}
-  try {
-    return JSON.parse(fs.readFileSync(file, 'utf8'))
-  } catch (err) {
-    if (err.code === 'ENOENT') return {}
-    throw err
-  }
-}
-
-function loadState(statePath) {
+function loadState(statePath, strict = false) {
   if (!statePath) return {}
   try {
     return JSON.parse(fs.readFileSync(statePath, 'utf-8'))
-  } catch {
+  } catch (err) {
+    if (strict && err.code !== 'ENOENT') throw err
     return {}
   }
 }
@@ -1296,28 +1289,6 @@ function warnStderr(msg) {
 const MERGING_KEYS = new Set(['squashOnly', 'deleteBranchOnMerge', 'squashMessage'])
 
 function validateConfig(config, warn = warnStderr) {
-  const renames = (config.teams || [])
-    .filter((team) => team.renamedFrom !== undefined)
-    .map((team) => ({ from: team.renamedFrom, to: slugify(team.name), name: team.name }))
-  if (renames.length) {
-    validateTeamRenames(renames)
-    const retired = new Set(renames.map((rename) => rename.from))
-    function requireCurrent(entry, field) {
-      if (entry[field] && retired.has(slugify(entry[field]))) {
-        throw new Error('Replace the old team name in config: ' + entry[field])
-      }
-    }
-    for (const team of config.teams || []) {
-      requireCurrent(team, 'name')
-      requireCurrent(team, 'parent')
-    }
-    for (const repo of config.repos || []) {
-      teamReferences(
-        resolve(resolveDefaults(repo, config.defaults), config.presets || {}),
-        requireCurrent
-      )
-    }
-  }
   if ((config.admins || config.members) && config.teams) {
     const allowed = new Set([
       ...(config.admins || []).map((u) => u.toLowerCase()),
@@ -1426,7 +1397,6 @@ function validateConfig(config, warn = warnStderr) {
     }
     validateMerging(entry && entry.merging, 'defaults "' + name + '"', warn)
   }
-  return renames
 }
 
 // "$ref"s are already resolved here. A legacy bare preset name ("merging": "name")
@@ -3169,7 +3139,7 @@ async function reconcileTeams(org, name, desired, prev, dry) {
   for (const [slug] of prevMap) {
     if (desiredMap.has(slug)) continue
     if (replacing) {
-      const current = await readOptionalTeamResource(['api', `orgs/${org}/teams/${slug}`])
+      const current = await getOrgTeam(org, slug)
       if (!current || desiredMap.has(current.slug)) continue
       if (current.slug !== slug)
         throw new Error('Unexpected team slug when removing a grant: ' + slug)
@@ -3399,20 +3369,54 @@ async function reconcileOrgMembers(org, desired, prev, role, allDesired, dry) {
   }
 }
 
-function teamSettings(team) {
-  if (team.renamedFrom === undefined) return team
-  const { renamedFrom, ...settings } = team
-  return settings
+// Keep the managed roster when moving its state key. The pending ID lets a
+// retry distinguish a completed PATCH from an unrelated team at the new slug.
+async function renameOrgTeam(org, team, state, dry, statePath) {
+  const from = team.renamedFrom
+  const to = slugify(team.name)
+  const previous = state.teams[from] || {}
+  const pending = previous.pendingRename
+  const source = await getOrgTeam(org, from)
+  const target = await getOrgTeam(org, to)
+  if (state.teams[to] || (pending && pending.to !== to))
+    throw new Error('Conflicting team rename state: ' + to)
+  let existing = target
+  if (target) {
+    if (!pending || pending.id !== target.id || target.slug !== to)
+      throw new Error('Team name already taken: ' + to)
+  } else {
+    if (
+      source?.slug !== from ||
+      !Number.isSafeInteger(source.id) ||
+      source.id <= 0 ||
+      (pending && pending.id !== source.id)
+    )
+      throw new Error('Cannot verify source team: ' + from)
+    print(dry, 'rename-team', org + '/' + from, to + ', id ' + source.id)
+    existing = source
+    if (!dry) {
+      if (!statePath) throw new Error('Team rename requires a state path')
+      state.teams[from] = { ...previous, pendingRename: { to, id: source.id } }
+      saveState(statePath, state)
+      const endpoint = `organizations/${source.organization.id}/team/${source.id}`
+      const result = await gh(['api', endpoint, '--method', 'PATCH', '--input', '-'], {
+        body: { name: team.name }
+      })
+      existing = JSON.parse(result)
+      if (existing.id !== source.id || existing.slug !== to)
+        throw new Error('Unexpected renamed team: ' + to)
+    }
+  }
+  state.teams[to] = { ...previous, name: team.name, renamedFrom: from }
+  delete state.teams[to].pendingRename
+  delete state.teams[from]
+  if (!dry && statePath) saveState(statePath, state)
+  return existing
 }
 
 async function reconcileOrgTeam(org, team, prevTeam, dry, renamed) {
   const slug = slugify(team.name)
-  const existing = renamed
-    ? await getOrgTeamOrThrow(org, renamed.slug)
-    : await getOrgTeam(org, slug)
-  if (renamed && (existing.id !== renamed.id || existing.slug !== renamed.slug)) {
-    throw new Error('Unexpected team identity while reconciling ' + slug)
-  }
+  const existing = renamed || (await getOrgTeam(org, slug))
 
   if (!existing) {
     print(dry, 'create-team', org, team.name)
@@ -3497,11 +3501,7 @@ async function getOrgTeamOrThrow(org, slug) {
 }
 
 async function getOrgTeam(org, slug) {
-  try {
-    return await getOrgTeamOrThrow(org, slug)
-  } catch {
-    return null
-  }
+  return readOptionalTeamResource(['api', `orgs/${org}/teams/${slug}`])
 }
 
 async function getOrgTeamMembers(org, slug) {
@@ -3613,11 +3613,7 @@ async function reconcileEnvironment(org, repoName, env, dry) {
       .map((r) => r.reviewer.slug)
       .sort()
 
-    const reviewerRule = current.protection_rules?.find(
-      (rule) => rule.type === 'required_reviewers'
-    )
-    const currentPreventSelfReview =
-      (reviewerRule?.prevent_self_review ?? current.prevent_self_review) === true
+    const currentPreventSelfReview = current.prevent_self_review === true
     const currentPolicy = current.deployment_branch_policy
       ? {
           protected_branches: current.deployment_branch_policy.protected_branches === true,

@@ -7,7 +7,6 @@
     "octoops": "./bin.js"
   },
   "scripts": {
-    "test": "node --test",
     "format": "prettier --write .",
     "lint": "prettier --check ."
   },

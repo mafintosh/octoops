@@ -842,16 +842,7 @@ Removing someone from the org also removes them from all teams. If that person i
 }
 ```
 
-Org teams are reconciled before repos. Parent teams should come before children in the array. Members not in the list are removed. Teams in state but not in config are deleted. Changing just the name creates a new team and removes the old one. To rename the existing GitHub team, set `renamedFrom` to its old slug:
-
-```json
-{
-  "org": "my-org",
-  "teams": [{ "name": "platform", "renamedFrom": "backend", "privacy": "closed" }]
-}
-```
-
-Apply the config containing the team entry first. OctoOps records the original team ID in that config's state and uses GitHub's native team update to change its name. The team keeps its members and grants. Update references such as repository permissions and CODEOWNERS to the new slug. Config filenames are arbitrary. A dry run previews the rename without writing state.
+Org teams are reconciled before repos. Parent teams should come before children in the array. Members not in the list are removed. Teams in state but not in config are deleted. To rename a team in place, set its new `name` and add `"renamedFrom": "old-slug"` to the same entry. Apply the team config before updating its references.
 
 ### Add individual collaborators to a repo
 
