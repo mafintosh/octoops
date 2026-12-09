@@ -663,6 +663,7 @@ function migrateRenameState(state, org, from, to) {
 }
 
 async function resync(config, opts = {}) {
+  config = normalizeMembers(config)
   const importOpts = {}
   const only = []
   if (config.admins || config.members) only.push('members')
@@ -1641,7 +1642,9 @@ function memberRecord(entry, where) {
     )
   }
   if (entry.role !== undefined && !MEMBER_ROLES.has(entry.role)) {
-    throw new Error('role of member "' + entry.github + '" in ' + where + ' must be "admin" or "member"')
+    throw new Error(
+      'role of member "' + entry.github + '" in ' + where + ' must be "admin" or "member"'
+    )
   }
   return { github: entry.github, npm: entry.npm === undefined ? null : entry.npm, role: entry.role }
 }

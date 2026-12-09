@@ -835,7 +835,6 @@ A record can also say the person's role, which lets one list hold everybody:
 
 `role` is `admin` or `member`, and `member` when left out. That is the same as `"admins": ["alice"]` next to the other two. The two forms read the same state, so a config can move from one to the other without an apply noticing. A `members` list in which no record is an admin leaves the admins unmanaged, as a config without `admins` always has.
 
-
 ### Manage org teams
 
 ```json
