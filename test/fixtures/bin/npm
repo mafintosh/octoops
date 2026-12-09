@@ -1,0 +1,54 @@
+#!/usr/bin/env node
+// Stands in for npm in tests. Logs every call to $FAKE_DIR/calls.log, answers
+// reads from $FAKE_DIR/world.json, keeps trusted publishers in
+// $FAKE_DIR/trust.json, accepts the writes octoops is known to make, and
+// fails on anything else.
+const fs = require('fs')
+const path = require('path')
+
+const dir = process.env.FAKE_DIR
+const args = process.argv.slice(2)
+fs.appendFileSync(path.join(dir, 'calls.log'), 'npm ' + args.join(' ') + '\n')
+const world = JSON.parse(fs.readFileSync(path.join(dir, 'world.json'), 'utf8'))
+const trustFile = path.join(dir, 'trust.json')
+const trust = fs.existsSync(trustFile) ? JSON.parse(fs.readFileSync(trustFile, 'utf8')) : {}
+
+function fail(message) {
+  process.stderr.write(message + '\n')
+  process.exit(1)
+}
+const flag = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : null)
+
+if ((world.fail || []).some((f) => args.join(' ').includes(f))) fail('fake npm: forced failure')
+
+const [cmd, sub] = args
+if (cmd === 'whoami') {
+  if (!world.user) fail('npm error code ENEEDAUTH')
+  console.log(world.user)
+} else if (cmd === 'view') {
+  const pkg = (world.packages || {})[args[1]]
+  if (!pkg) fail('npm error code E404\nnpm error 404 Not Found - ' + args[1])
+  if (args[2] === 'name') console.log(args[1])
+  else if (args[2] === 'maintainers') console.log(JSON.stringify(pkg.maintainers || []))
+  else if (args[2] === 'deprecated')
+    console.log(pkg.deprecated ? JSON.stringify(pkg.deprecated) : '')
+  else fail('fake npm: no stub for ' + args.join(' '))
+} else if (cmd === 'trust' && sub === 'list') {
+  // npm prints one object per publisher, never a list
+  for (const p of trust[args[2]] || []) console.log(JSON.stringify(p, null, 2))
+} else if (cmd === 'trust' && sub === 'github') {
+  const list = (trust[args[2]] = trust[args[2]] || [])
+  list.push({
+    type: 'github',
+    id: 'id-' + (list.length + 1),
+    file: flag('--file'),
+    repository: flag('--repository'),
+    environment: flag('--environment')
+  })
+  fs.writeFileSync(trustFile, JSON.stringify(trust))
+} else if (cmd === 'trust' && sub === 'revoke') {
+  trust[args[2]] = (trust[args[2]] || []).filter((p) => p.id !== flag('--id'))
+  fs.writeFileSync(trustFile, JSON.stringify(trust))
+} else if (!['owner', 'deprecate', 'publish'].includes(cmd)) {
+  fail('fake npm: no stub for ' + args.join(' '))
+}
