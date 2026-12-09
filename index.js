@@ -685,6 +685,12 @@ async function resync(config, opts = {}) {
   if (config.teams && fresh.teams) {
     const keep = new Set(config.teams.map((t) => t.name))
     fresh.teams = fresh.teams.filter((t) => keep.has(t.name))
+    // a handled rename lives only in state, GitHub does not remember the old name
+    const renames = new Map(config.teams.map((t) => [slugify(t.name), t.renamedFrom]))
+    for (const t of fresh.teams) {
+      const from = renames.get(slugify(t.name))
+      if (from) t.renamedFrom = from
+    }
   }
 
   if (config.orgSecrets && fresh.orgSecrets) {
@@ -849,8 +855,34 @@ async function apply(config, opts = {}) {
 
       for (const team of config.teams || []) {
         const key = slugify(team.name)
+        // where the team lives on GitHub right now, a dry run leaves it on the old slug
+        let liveSlug = key
+        // one-shot like a repo rename, the state entry records the renamedFrom it handled
+        if (team.renamedFrom && (teamState[key] || {}).renamedFrom !== team.renamedFrom) {
+          const oldKey = slugify(team.renamedFrom)
+          const result = await githubRenameTeam(config.org, team.renamedFrom, team.name, dry)
+          if (result === 'missing') {
+            print(dry, 'skip-rename', config.org, team.renamedFrom + ' not found, creating instead')
+          } else {
+            if (result === 'renamed' && dry) liveSlug = oldKey
+            // the old entry describes the team we just renamed, so members diff
+            // against it and the removal pass below does not delete the old slug.
+            // done in memory on dry runs too
+            if (oldKey !== key && teamState[oldKey] !== undefined) {
+              teamState[key] = teamState[oldKey]
+              delete teamState[oldKey]
+            }
+          }
+          // recorded for the missing case too, so a team later created under the
+          // old name is not renamed onto this one
+          teamState[key] = { ...teamState[key], renamedFrom: team.renamedFrom }
+          if (!dry) {
+            state.teams = teamState
+            if (opts.statePath) saveState(opts.statePath, state)
+          }
+        }
         if (changed(team, teamState[key])) {
-          await reconcileOrgTeam(config.org, team, teamState[key], dry)
+          await reconcileOrgTeam(config.org, team, teamState[key], dry, liveSlug)
           if (!dry) {
             teamState[key] = team
             teamsChanged = true
@@ -1281,6 +1313,23 @@ function validateConfig(config, warn = warnStderr) {
         'team members not declared in admins/members:\n  - ' +
           missing.join('\n  - ') +
           '\nadd them to admins/members (extend a shared file if the canonical list lives elsewhere)'
+      )
+    }
+  }
+
+  const teamSlugs = new Set((config.teams || []).map((t) => slugify(t.name)))
+  for (const team of config.teams || []) {
+    if (team.renamedFrom === undefined) continue
+    const from = slugify(team.renamedFrom)
+    if (from === slugify(team.name)) {
+      warn('"renamedFrom" on team "' + team.name + '" equals its name and is ignored')
+    } else if (teamSlugs.has(from)) {
+      throw new Error(
+        'team "' +
+          team.name +
+          '" is renamedFrom "' +
+          team.renamedFrom +
+          '", which is still in "teams". Keep only one of them'
       )
     }
   }
@@ -3311,9 +3360,43 @@ async function reconcileOrgMembers(org, desired, prev, role, allDesired, dry) {
   }
 }
 
-async function reconcileOrgTeam(org, team, prevTeam, dry) {
+// Renames the team on GitHub, keeping its id, members and repo access. Returns
+// 'renamed', 'already' (GitHub has the new name) or 'missing' (neither exists).
+// Never touches whatever sits on the new name, that is the user's call.
+async function githubRenameTeam(org, from, to, dry) {
+  const oldSlug = slugify(from)
+  const newSlug = slugify(to)
+  if (oldSlug === newSlug) return 'already'
+
+  const source = await getOrgTeam(org, oldSlug)
+  const target = await getOrgTeam(org, newSlug)
+  if (!source) return target ? 'already' : 'missing'
+  if (target) {
+    throw new Error(
+      'team "' +
+        to +
+        '" already exists in ' +
+        org +
+        ', cannot rename "' +
+        from +
+        '" onto it. If it is an empty leftover from a mistaken apply, delete it and rerun'
+    )
+  }
+
+  print(dry, 'rename-team', org, from + ' -> ' + to)
+  if (!dry) {
+    await gh(['api', `orgs/${org}/teams/${oldSlug}`, '--method', 'PATCH', '--input', '-'], {
+      body: { name: to }
+    })
+    // the new slug can 404 on immediately-following calls, give it a moment
+    await new Promise((resolve) => setTimeout(resolve, 2000))
+  }
+  return 'renamed'
+}
+
+async function reconcileOrgTeam(org, team, prevTeam, dry, liveSlug) {
   const slug = slugify(team.name)
-  const existing = await getOrgTeam(org, slug)
+  const existing = await getOrgTeam(org, liveSlug || slug)
 
   if (!existing) {
     print(dry, 'create-team', org, team.name)

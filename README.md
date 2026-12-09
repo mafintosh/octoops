@@ -842,7 +842,15 @@ Removing someone from the org also removes them from all teams. If that person i
 }
 ```
 
-Org teams are reconciled before repos. Parent teams should come before children in the array. Members not in the list are removed. Teams in state but not in config are deleted. Renaming a team will create the new team and delete the old one.
+Org teams are reconciled before repos. Parent teams should come before children in the array. Members not in the list are removed. Teams in state but not in config are deleted.
+
+Just changing a team's `name` creates the new team and deletes the old one, which drops its GitHub id, discussions and any access granted outside this config. To rename it in place, set `renamedFrom` to the previous name:
+
+```json
+{ "name": "platform", "renamedFrom": "backend", "members": [...] }
+```
+
+Apply renames the team on GitHub (members, repo access and child teams carry over) and moves the state entry. Update every reference to the old name (`teams` on repos, `parent`, reviewers, bypass actors) in the same change. Once done the rename is recorded in state and not re-checked, so it is safe to leave in the config. If neither name exists on GitHub the team is created as usual; if both exist apply errors.
 
 ### Add individual collaborators to a repo
 
